@@ -358,31 +358,25 @@ fn sampleCanvas(ox: u32, oy: u32) -> vec4<f32> {
 
   let invFilterX = 1.0 / max(1.0, scaleX);
   let invFilterY = 1.0 / max(1.0, scaleY);
-  let radX = 2.0 * max(1.0, scaleX);
-  let radY = 2.0 * max(1.0, scaleY);
+  // Exact zero-skip Mitchell-Netravali for up to 2.5x downscale; clean exact area-box beyond 2.5x
+  let useBox = scaleX > 2.5 || scaleY > 2.5;
+  let radX = select(2.0 * max(1.0, scaleX), 0.5 * scaleX, useBox);
+  let radY = select(2.0 * max(1.0, scaleY), 0.5 * scaleY, useBox);
 
   let xStart = u32(max(0.0, floor(cx - radX)));
   let yStart = u32(max(0.0, floor(cy - radY)));
   let xEnd = max(xStart, min(params.srcW - 1u, u32(max(0.0, ceil(cx + radX)))));
   let yEnd = max(yStart, min(params.srcH - 1u, u32(max(0.0, ceil(cy + radY)))));
 
-  // Keep tap footprint bounded (<= 6x6) even for extreme downscales
-  let stepX = max(1u, (xEnd - xStart + 1u + 5u) / 6u);
-  let stepY = max(1u, (yEnd - yStart + 1u + 5u) / 6u);
-
   var accRgb = vec3<f32>(0.0);
   var accA = 0.0;
   var totalW = 0.0;
 
-  var sy = yStart;
-  loop {
-    if (sy > yEnd) { break; }
-    let wy = mitchell((f32(sy) - cy) * invFilterY);
+  for (var sy = yStart; sy <= yEnd; sy += 1u) {
+    let wy = select(mitchell((f32(sy) - cy) * invFilterY), 1.0, useBox);
     if (wy != 0.0) {
-      var sx = xStart;
-      loop {
-        if (sx > xEnd) { break; }
-        let wx = mitchell((f32(sx) - cx) * invFilterX);
+      for (var sx = xStart; sx <= xEnd; sx += 1u) {
+        let wx = select(mitchell((f32(sx) - cx) * invFilterX), 1.0, useBox);
         let w = wx * wy;
         if (w != 0.0) {
           let c = unpackRgba(canvas[sy * params.srcW + sx]);
@@ -390,10 +384,8 @@ fn sampleCanvas(ox: u32, oy: u32) -> vec4<f32> {
           accA += c.a * w;
           totalW += w;
         }
-        sx += stepX;
       }
     }
-    sy += stepY;
   }
 
   let avgA = accA / max(abs(totalW), 0.0001);
@@ -484,8 +476,8 @@ fn main(
           let bayer = BAYER8[((y & 7u) << 3u) | (x & 7u)] * params.ditherStrength;
           let dithered = vec3<f32>(
             clamp(lab.x + bayer, 0.0, 1.0),
-            lab.y + bayer * 0.45,
-            lab.z + bayer * 0.45
+            lab.y + bayer * 0.14,
+            lab.z + bayer * 0.14
           );
           let best = findBestPalette(lab, dithered, numColors, useDither);
           if (!keyframe && best == prevIdx) {

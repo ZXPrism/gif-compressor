@@ -411,7 +411,7 @@ export class GifCompressorApp {
               data-size-slider
               min="${minBytes}"
               max="${maxBytes}"
-              step="${Math.max(1024, Math.round((maxBytes - minBytes) / 200))}"
+              step="1024"
               value="${this.targetBytes}"
               ${this.busyMessage ? 'disabled' : ''}
             />

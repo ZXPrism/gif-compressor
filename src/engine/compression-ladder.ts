@@ -81,10 +81,11 @@ export function evaluateLadder(
     else if (u >= 0.28) tableSize = 128;
   }
 
-  // 4. Flat-region-gated 8x8 Bayer ordered dither scaled to palette quantization step
+  // 4. Subtle luminance-primary 8x8 Bayer ordered dither (calibrated to FFmpeg bayer_scale=4..5:
+  //    eliminates gradient banding without injecting chroma checkerboard noise or inflating LZW!)
   const baseDither =
-    tableSize >= 256 ? 0.022 : tableSize >= 128 ? 0.032 : tableSize >= 64 ? 0.042 : 0.05;
-  const ditherStrength = priority === 'sharp' ? baseDither * 0.75 : baseDither;
+    tableSize >= 256 ? 0.008 : tableSize >= 128 ? 0.011 : tableSize >= 64 ? 0.014 : 0.018;
+  const ditherStrength = priority === 'sharp' ? baseDither * 0.6 : baseDither;
 
   // 5 & 6. Priority-aware FPS thinning vs crisp Mitchell-Netravali downscaling
   let fpsKeep = 1.0;

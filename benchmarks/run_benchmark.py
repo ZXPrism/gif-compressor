@@ -411,6 +411,11 @@ def fmt_mb(num_bytes: int) -> str:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Run portable GIF quality + speed benchmarks")
     parser.add_argument("--regen-fixtures", action="store_true", help="Force regenerate fixtures")
     parser.add_argument(

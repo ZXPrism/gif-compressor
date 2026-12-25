@@ -28,6 +28,7 @@ import {
   extrapolateFullGifBytes,
   selectStratifiedBursts,
 } from './rate-controller';
+import { detectGifScenes, type SceneSegment } from './scene-detector';
 import { type DecodeBatchDescriptor, WasmCodec } from './wasm-loader';
 import { CodecWorkerPool } from './worker-pool';
 
@@ -52,6 +53,7 @@ interface DecodedCache {
 
 interface ChunkRetention {
   readonly chunkIndex: number;
+  readonly sceneId: number;
   readonly pixels: Uint8Array;
   readonly descs: FrameEncodeDescriptor[];
   encodedBytes: number;
@@ -175,7 +177,8 @@ export class GifCompressorEngine {
   private rawBytes: Uint8Array | null = null;
   private scanInfo: GifScanInfo | null = null;
   private decodedCache: DecodedCache | null = null;
-  private palettesByTableSize = new Map<number, Uint8Array>();
+  private scenes: SceneSegment[] = [];
+  private palettesBySceneAndSize = new Map<string, Uint8Array>();
   private burstPlan: BurstPlan | null = null;
   private curvesByPriority = new Map<QualityPriority, CurveSample[]>();
   private lastProbeMs = 0;
@@ -229,7 +232,8 @@ export class GifCompressorEngine {
   ): Promise<{ scan: GifScanInfo; probe: ProbeReport }> {
     this.rawBytes = fileBytes;
     this.decodedCache = null;
-    this.palettesByTableSize.clear();
+    this.scenes = [];
+    this.palettesBySceneAndSize.clear();
     this.curvesByPriority.clear();
     this.gpu.releaseBurstSnapshots();
 
@@ -267,17 +271,18 @@ export class GifCompressorEngine {
     const decodeMs = performance.now() - tDec0;
     this.lastDecodeMs = decodeMs;
 
-    // 4. Capture exact composited burst snapshots into VRAM (zero CPU readback!)
+    // 4. Detect scene cuts (~1-2ms) & capture exact composited burst snapshots into VRAM
     onProgress?.({
       phase: 'probe',
       fraction: 0.55,
-      detail: 'Building perceptual palettes & probing compression curve…',
+      detail: 'Detecting scenes, building perceptual palettes & probing curve…',
     });
     const tPal0 = performance.now();
+    this.scenes = detectGifScenes(fileBytes, scan, this.decodedCache?.subrects ?? null);
     const burstFrameSamples = await this.captureBurstsAndCollectSamples(fileBytes, scan, burstPlan);
 
-    // 5. Build all 5 Oklab palettes (256/128/64/32/16) in parallel across workers (~5-10ms)
-    await this.buildAllTierPalettes(fileBytes, scan, burstFrameSamples);
+    // 5. Build Global + per-scene Oklab palettes (256/128/64/32/16) in parallel across workers
+    await this.buildAllScenePalettes(fileBytes, scan, burstFrameSamples);
     const paletteMs = performance.now() - tPal0;
 
     // 6. Probe full ladder curve for requested priority
@@ -397,14 +402,14 @@ export class GifCompressorEngine {
         const sortedHeavy = [...passResult.retainedChunks].sort(
           (a, b) => b.encodedBytes - a.encodedBytes,
         );
-        const paletteRgb = this.getPaletteForTableSize(initialPred.params.tableSize);
         const transparentIdx = initialPred.params.tableSize - 1;
         const boostLambda = Math.min(
-          0.24,
-          Math.max(0.06, initialPred.params.lambdaLossy * (1 + (excessRatio - 1) * 5.5) + 0.035),
+          0.14,
+          Math.max(0.045, initialPred.params.lambdaLossy * (1 + (excessRatio - 1) * 4.5) + 0.025),
         );
 
         const fixJobs = sortedHeavy.slice(0, Math.min(4, sortedHeavy.length)).map(async (ret) => {
+          const paletteRgb = this.getPaletteForScene(ret.sceneId, initialPred.params.tableSize);
           const reEncoded = await this.workers.encodeChunk(
             ret.pixels,
             ret.descs,
@@ -434,8 +439,14 @@ export class GifCompressorEngine {
       overshootFixMs += performance.now() - tFix0;
     }
 
-    // Stage 3B: If STILL over target (e.g. probe underestimated an unusual GIF), calibrate exact u and run 1 corrective pass
-    if (passResult.totalBytes > clampedTarget && initialPred.u < 0.995) {
+    // Stage 3B: If STILL over target, calibrate exact u using observed Pass-1 size (up to 2 tries)
+    let curU = initialPred.u;
+    let curAim = aimBytes;
+    for (
+      let attempt = 0;
+      attempt < 2 && passResult.totalBytes > clampedTarget && curU < 0.995;
+      attempt++
+    ) {
       const tFix0 = performance.now();
       onProgress?.({
         phase: 'overshoot-fix',
@@ -443,20 +454,21 @@ export class GifCompressorEngine {
         detail: 'Calibrating exact target size…',
       });
 
-      // Scale target proportionally using actual Pass-1 observation
-      const correctionFactor = (clampedTarget * 0.93) / Math.max(1, passResult.totalBytes);
-      const calibratedTarget = Math.max(1024, Math.round(aimBytes * correctionFactor));
+      const excess = passResult.totalBytes / Math.max(1, clampedTarget) - 1;
+      const correctionFactor = (clampedTarget * 0.95) / Math.max(1, passResult.totalBytes);
+      curAim = Math.max(1024, Math.round(curAim * correctionFactor));
       const correctedPred = solveUForTarget(
         samples,
-        calibratedTarget,
+        curAim,
         priority,
         scan.width,
         scan.height,
         scan.frameCount,
         scan.avgFps,
       );
-      const nextU = Math.min(1.0, Math.max(correctedPred.u, initialPred.u + 0.08));
-      const nextParams = evaluateLadder(nextU, priority, scan.frameCount);
+      const minStep = Math.max(0.025, Math.min(0.12, excess * 0.55));
+      curU = Math.min(1.0, Math.max(correctedPred.u, curU + minStep));
+      const nextParams = evaluateLadder(curU, priority, scan.frameCount);
 
       passResult = await this.executeSinglePass(
         rawBytes,
@@ -518,12 +530,33 @@ export class GifCompressorEngine {
     };
   }
 
-  private getPaletteForTableSize(tableSize: number): Uint8Array {
-    const pal = this.palettesByTableSize.get(tableSize);
-    if (!pal) {
-      throw new Error(`Missing prebuilt palette for table size ${tableSize}`);
+  private getSceneForFrame(frameIndex: number): SceneSegment {
+    for (const sc of this.scenes) {
+      if (frameIndex >= sc.startFrame && frameIndex < sc.endFrame) {
+        return sc;
+      }
     }
-    return pal;
+    return (
+      this.scenes[0] ?? {
+        sceneId: 0,
+        startFrame: 0,
+        endFrame: this.scanInfo?.frameCount ?? 0,
+        useLocalPalette: false,
+        signature: new Float32Array(64),
+      }
+    );
+  }
+
+  private getPaletteForScene(sceneId: number, tableSize: number): Uint8Array {
+    const specific = this.palettesBySceneAndSize.get(`${sceneId}:${tableSize}`);
+    if (specific) {
+      return specific;
+    }
+    const fallback = this.palettesBySceneAndSize.get(`0:${tableSize}`);
+    if (!fallback) {
+      throw new Error(`Missing prebuilt palette for scene ${sceneId}, table size ${tableSize}`);
+    }
+    return fallback;
   }
 
   /**
@@ -691,42 +724,103 @@ export class GifCompressorEngine {
   }
 
   /**
-   * Build all 5 palette tiers (256 / 128 / 64 / 32 / 16) in parallel across workers (~5-10ms).
-   * If source already uses a single Global Color Table with no LCTs and fits <= tier, reuse it at tier 256!
+   * Build all 5 palette tiers (256 / 128 / 64 / 32 / 16) for Global Color Table (scene 0 + any
+   * non-divergent scenes) AND dedicated local palettes for divergent scenes in parallel!
    */
-  private async buildAllTierPalettes(
+  private async buildAllScenePalettes(
     fileBytes: Uint8Array,
     scan: GifScanInfo,
-    sampledFrames: readonly { readonly meta: GifFrameMeta; readonly pixels: Uint8Array }[],
+    burstSamples: readonly { readonly meta: GifFrameMeta; readonly pixels: Uint8Array }[],
   ): Promise<void> {
-    const hasLocalPalettes = scan.frames.some((f) => f.lctSize > 0);
-    const { entries, count } = buildWeightedColorEntries(fileBytes, scan, sampledFrames);
+    const hasLocalSourcePalettes = scan.frames.some((f) => f.lctSize > 0);
+    const localScenes = this.scenes.filter((s) => s.useLocalPalette);
 
-    const tasks = PALETTE_TIERS.map(async (tableSize) => {
-      const maxOpaque = tableSize - 1;
-      // Fast exact reuse for single-GCT GIFs at full 256 tier when GCT fits <= 255 colors
-      if (tableSize === 256 && !hasLocalPalettes && scan.gctSize > 0 && scan.gctSize <= 256) {
-        // Still build an Oklab palette if GCT uses all 256 entries (we need 1 slot for transparency)
-        const gctBytes = fileBytes.subarray(scan.gctOffset, scan.gctOffset + scan.gctSize * 3);
-        if (scan.gctSize <= 255) {
-          const padded = new Uint8Array(256 * 3);
-          padded.set(gctBytes);
-          this.palettesByTableSize.set(256, padded);
-          return;
+    const sampleFramesInRange = (
+      start: number,
+      end: number,
+      maxSamples: number,
+    ): { meta: GifFrameMeta; pixels: Uint8Array }[] => {
+      if (!this.decodedCache) {
+        return burstSamples.filter((s) => s.meta.index >= start && s.meta.index < end);
+      }
+      const len = end - start;
+      const step = Math.max(1, Math.floor(len / maxSamples));
+      const out: { meta: GifFrameMeta; pixels: Uint8Array }[] = [];
+      for (let i = start; i < end; i += step) {
+        const meta = scan.frames[i];
+        const pixels = this.decodedCache.subrects[i];
+        if (meta && pixels) {
+          out.push({ meta, pixels });
         }
       }
+      return out;
+    };
 
-      const opaquePal = await this.workers.buildPaletteWeighted(entries, count, maxOpaque);
-      const fullTable = new Uint8Array(tableSize * 3);
-      fullTable.set(opaquePal.subarray(0, maxOpaque * 3));
-      this.palettesByTableSize.set(tableSize, fullTable);
-    });
+    // Global Color Table covers scene 0 (plus any non-divergent scenes sharing GCT)
+    const gctSamples =
+      localScenes.length === 0
+        ? burstSamples
+        : this.scenes
+            .filter((s) => !s.useLocalPalette)
+            .flatMap((s) => sampleFramesInRange(s.startFrame, s.endFrame, 12));
+    const effectiveGctSamples = gctSamples.length > 0 ? gctSamples : burstSamples;
+    const gctHist = buildWeightedColorEntries(fileBytes, scan, effectiveGctSamples);
 
-    await Promise.all(tasks);
+    const jobs: Promise<void>[] = [];
+
+    for (const tableSize of PALETTE_TIERS) {
+      const maxOpaque = tableSize - 1;
+      if (
+        tableSize === 256 &&
+        localScenes.length === 0 &&
+        !hasLocalSourcePalettes &&
+        scan.gctSize > 0 &&
+        scan.gctSize <= 255
+      ) {
+        const padded = new Uint8Array(256 * 3);
+        padded.set(fileBytes.subarray(scan.gctOffset, scan.gctOffset + scan.gctSize * 3));
+        this.palettesBySceneAndSize.set('0:256', padded);
+        continue;
+      }
+
+      jobs.push(
+        this.workers
+          .buildPaletteWeighted(gctHist.entries, gctHist.count, maxOpaque)
+          .then((opaquePal) => {
+            const fullTable = new Uint8Array(tableSize * 3);
+            fullTable.set(opaquePal.subarray(0, maxOpaque * 3));
+            this.palettesBySceneAndSize.set(`0:${tableSize}`, fullTable);
+          }),
+      );
+    }
+
+    // Build dedicated Oklab palettes for each divergent scene in parallel across workers
+    for (const sc of localScenes) {
+      const scSamples = sampleFramesInRange(sc.startFrame, sc.endFrame, 10);
+      if (scSamples.length === 0) {
+        continue;
+      }
+      const scHist = buildWeightedColorEntries(fileBytes, scan, scSamples);
+      for (const tableSize of PALETTE_TIERS) {
+        const maxOpaque = tableSize - 1;
+        jobs.push(
+          this.workers
+            .buildPaletteWeighted(scHist.entries, scHist.count, maxOpaque)
+            .then((opaquePal) => {
+              const fullTable = new Uint8Array(tableSize * 3);
+              fullTable.set(opaquePal.subarray(0, maxOpaque * 3));
+              this.palettesBySceneAndSize.set(`${sc.sceneId}:${tableSize}`, fullTable);
+            }),
+        );
+      }
+    }
+
+    await Promise.all(jobs);
   }
 
   /**
-   * Probe all 8 ladder points using VRAM-resident burst snapshots + parallel worker LZW encodes.
+   * Probe all 8 ladder points using VRAM-resident burst snapshots + ACTUAL fpsKeep thinning
+   * and scene-aware palettes for accurate Pass-1 size prediction.
    */
   private async probePriorityCurve(priority: QualityPriority): Promise<CurveSample[]> {
     const scan = this.scanInfo;
@@ -735,68 +829,128 @@ export class GifCompressorEngine {
       throw new Error('GIF not loaded');
     }
 
-    const snapshotSlots = plan.snapshotFrameIndices.map((_, idx) => idx);
-    const burstKeyframeCount = plan.isBurstStart.reduce((acc, v) => acc + (v ? 1 : 0), 0);
-
-    // Queue GPU quantization for each ladder point, overlapping with parallel WASM LZW worker encodes!
     const encodePromises: Promise<CurveSample>[] = [];
 
     for (const u of PROBE_U_VALUES) {
       const params = evaluateLadder(u, priority, scan.frameCount);
       const dims = computeScaledDimensions(scan.width, scan.height, params.scale);
-      const paletteRgb = this.getPaletteForTableSize(params.tableSize);
       const transparentIdx = params.tableSize - 1;
 
-      const gpuChunk = await this.gpu.quantizeBurstSnapshots({
-        snapshotSlots,
-        isKeyframeFlags: plan.isBurstStart,
-        outW: dims.width,
-        outH: dims.height,
-        paletteRgb,
-        numOpaqueColors: params.maxOpaqueColors,
-        transparentIdx,
-        tauTemp: params.tauTemp,
-        ditherStrength: params.ditherStrength,
-      });
+      // Actually apply fpsKeep thinning within each burst window so delta-frame expansion is measured directly!
+      const keptSlotsByScene = new Map<
+        number,
+        { slots: number[]; isKf: boolean[]; delays: number[]; useLct: boolean }
+      >();
 
-      const descs = this.buildChunkEncodeDescriptors(
-        gpuChunk,
-        plan.snapshotFrameIndices.map((fIdx) => scan.frames[fIdx]?.delayCs ?? 10),
-        plan.isBurstStart,
-        false,
-      );
+      let slotCursor = 0;
+      let totalBurstKeptKeyframes = 0;
+      for (const win of plan.windows) {
+        const winLen = win.length;
+        const keepCount =
+          params.fpsKeep >= 0.99 || winLen <= 2
+            ? winLen
+            : Math.max(2, Math.round(winLen * params.fpsKeep));
+        const keptLocal: number[] = [0];
+        if (keepCount > 1 && winLen > 1) {
+          for (let k = 1; k < keepCount; k++) {
+            const rel = Math.min(winLen - 1, Math.round((k * (winLen - 1)) / (keepCount - 1)));
+            if (rel !== keptLocal[keptLocal.length - 1]) {
+              keptLocal.push(rel);
+            }
+          }
+        }
 
-      // Dispatch Lossy LZW encode to Web Worker immediately (runs concurrently with next GPU point!)
-      const headerBytes = 13 + params.tableSize * 3 + (scan.frameCount > 1 ? 19 : 0);
-      const job = this.workers
-        .encodeChunk(
-          gpuChunk.pixels,
-          descs,
+        let prevSceneId = -1;
+        for (let idx = 0; idx < keptLocal.length; idx++) {
+          const rel = keptLocal[idx] ?? 0;
+          const nextRel = idx + 1 < keptLocal.length ? (keptLocal[idx + 1] ?? winLen) : winLen;
+          let delaySum = 0;
+          for (let d = rel; d < nextRel; d++) {
+            delaySum += Math.max(2, scan.frames[win.startFrame + d]?.delayCs ?? 10);
+          }
+          const fIdx = win.startFrame + rel;
+          const scene = this.getSceneForFrame(fIdx);
+          const scKey = scene.useLocalPalette ? scene.sceneId : 0;
+          const isKf = idx === 0 || scKey !== prevSceneId;
+          if (isKf) {
+            totalBurstKeptKeyframes++;
+          }
+          prevSceneId = scKey;
+
+          let bucket = keptSlotsByScene.get(scKey);
+          if (!bucket) {
+            bucket = { slots: [], isKf: [], delays: [], useLct: scene.useLocalPalette };
+            keptSlotsByScene.set(scKey, bucket);
+          }
+          bucket.slots.push(slotCursor + rel);
+          bucket.isKf.push(isKf);
+          bucket.delays.push(delaySum);
+        }
+
+        slotCursor += winLen;
+      }
+
+      const subEncodeJobs: Promise<number>[] = [];
+      for (const [scKey, bucket] of keptSlotsByScene.entries()) {
+        const paletteRgb = this.getPaletteForScene(scKey, params.tableSize);
+        const gpuChunk = await this.gpu.quantizeBurstSnapshots({
+          snapshotSlots: bucket.slots,
+          isKeyframeFlags: bucket.isKf,
+          outW: dims.width,
+          outH: dims.height,
           paletteRgb,
-          params.tableSize,
+          numOpaqueColors: params.maxOpaqueColors,
           transparentIdx,
-          params.lambdaLossy,
-          true,
-        )
-        .then((encoded) => {
-          const estimatedBytes = extrapolateFullGifBytes({
-            scan,
-            plan,
-            burstEncodedBytes: encoded.byteLength,
-            burstKeyframeCount,
-            burstTotalFrames: snapshotSlots.length,
-            headerBytes,
-            fpsKeep: params.fpsKeep,
-          });
-          return {
-            u,
-            params,
-            estimatedBytes,
-            outWidth: dims.width,
-            outHeight: dims.height,
-            outFps: Math.max(1, Math.round(scan.avgFps * params.fpsKeep * 10) / 10),
-          };
+          tauTemp: params.tauTemp,
+          ditherStrength: params.ditherStrength,
         });
+
+        const descs = this.buildChunkEncodeDescriptors(
+          gpuChunk,
+          bucket.delays,
+          bucket.isKf,
+          false,
+          bucket.useLct,
+        );
+
+        subEncodeJobs.push(
+          this.workers
+            .encodeChunk(
+              gpuChunk.pixels,
+              descs,
+              paletteRgb,
+              params.tableSize,
+              transparentIdx,
+              params.lambdaLossy,
+              true,
+            )
+            .then((enc) => enc.byteLength),
+        );
+      }
+
+      const headerBytes = 13 + params.tableSize * 3 + (scan.frameCount > 1 ? 19 : 0);
+      const totalBurstWindowFrames = plan.snapshotFrameIndices.length;
+      const job = Promise.all(subEncodeJobs).then((lens) => {
+        const burstEncodedBytes = lens.reduce((a, b) => a + b, 0);
+        const estimatedBytes = extrapolateFullGifBytes({
+          scan,
+          plan,
+          burstEncodedBytes,
+          burstKeyframeCount: totalBurstKeptKeyframes,
+          burstTotalFrames: totalBurstWindowFrames,
+          headerBytes,
+          fpsKeep: params.fpsKeep,
+          burstAlreadyThinned: true,
+        });
+        return {
+          u,
+          params,
+          estimatedBytes,
+          outWidth: dims.width,
+          outHeight: dims.height,
+          outFps: Math.max(1, Math.round(scan.avgFps * params.fpsKeep * 10) / 10),
+        };
+      });
 
       encodePromises.push(job);
     }
@@ -829,13 +983,13 @@ export class GifCompressorEngine {
     encodeMs: number;
   }> {
     const dims = computeScaledDimensions(scan.width, scan.height, baseParams.scale);
-    const paletteRgb = this.getPaletteForTableSize(baseParams.tableSize);
+    const gctPaletteRgb = this.getPaletteForScene(0, baseParams.tableSize);
     const transparentIdx = baseParams.tableSize - 1;
     const includeLoop = scan.frameCount > 1;
     const header = this.mainCodec.buildHeader(
       dims.width,
       dims.height,
-      paletteRgb,
+      gctPaletteRgb,
       baseParams.tableSize,
       transparentIdx,
       scan.loopCount,
@@ -845,15 +999,47 @@ export class GifCompressorEngine {
     const framePlan = selectKeptFrames(scan.frames, baseParams.fpsKeep);
     const chunkFrames = this.computeChunkFrameCount(scan.width, scan.height);
 
-    // Precompute chunk boundaries and original byte shares for VBV budgeting
-    const chunks: { start: number; end: number; origBytes: number }[] = [];
-    for (let s = 0; s < scan.frameCount; s += chunkFrames) {
-      const e = Math.min(scan.frameCount, s + chunkFrames);
-      let origBytes = 0;
-      for (let i = s; i < e; i++) {
-        origBytes += scan.frames[i]?.dataLen ?? 0;
+    // Split GOP chunks cleanly at scene boundaries so each chunk uses one consistent palette!
+    const chunks: {
+      start: number;
+      end: number;
+      origBytes: number;
+      sceneId: number;
+      useLct: boolean;
+      isSceneStart: boolean;
+    }[] = [];
+
+    const activeScenes =
+      this.scenes.length > 0
+        ? this.scenes
+        : [
+            {
+              sceneId: 0,
+              startFrame: 0,
+              endFrame: scan.frameCount,
+              useLocalPalette: false,
+              signature: new Float32Array(64),
+            },
+          ];
+
+    for (const sc of activeScenes) {
+      let isFirstInScene = true;
+      for (let s = sc.startFrame; s < sc.endFrame; s += chunkFrames) {
+        const e = Math.min(sc.endFrame, s + chunkFrames);
+        let origBytes = 0;
+        for (let i = s; i < e; i++) {
+          origBytes += scan.frames[i]?.dataLen ?? 0;
+        }
+        chunks.push({
+          start: s,
+          end: e,
+          origBytes,
+          sceneId: sc.useLocalPalette ? sc.sceneId : 0,
+          useLct: sc.useLocalPalette,
+          isSceneStart: isFirstInScene,
+        });
+        isFirstInScene = false;
       }
-      chunks.push({ start: s, end: e, origBytes });
     }
 
     // Reserve ~2.5% VBV margin below hard cap so Pass 1 lands safely under targetBytes
@@ -864,14 +1050,14 @@ export class GifCompressorEngine {
       baseParams,
     });
 
-    // Detect if source GIF is a transparent-background sticker (uses disposal=2 clearing)
+    // Detect if source GIF is a transparent-background sticker (uses disposal=2/3 clearing)
     const sourceUsesBgRestore =
-      scan.frames.some((f) => f.disposal === 2) &&
+      scan.frames.some((f) => f.disposal === 2 || f.disposal === 3) &&
       ((scan.frames[0]?.transparentIndex ?? -1) >= 0 ||
         (scan.frames[0]?.width ?? scan.width) < scan.width);
 
     this.gpu.resetSession(scan.width, scan.height, dims.width, dims.height, transparentIdx);
-    this.gpu.uploadTargetPalette(paletteRgb);
+    let activeGpuPaletteKey = -1;
 
     const encodedChunks = new Array<Uint8Array>(chunks.length);
     const retainedChunks: ChunkRetention[] = [];
@@ -896,6 +1082,13 @@ export class GifCompressorEngine {
         detail: `Compressing chunk ${cIdx + 1}/${chunks.length}…`,
       });
 
+      const scenePaletteRgb = this.getPaletteForScene(ch.sceneId, baseParams.tableSize);
+      const paletteSwitched = activeGpuPaletteKey !== ch.sceneId;
+      if (paletteSwitched) {
+        this.gpu.uploadTargetPalette(scenePaletteRgb);
+        activeGpuPaletteKey = ch.sceneId;
+      }
+
       const subrects = this.decodedCache
         ? this.decodedCache.subrects.slice(ch.start, ch.end)
         : await this.decodeFrameRangeParallel(fileBytes, scan.frames, ch.start, ch.end);
@@ -905,6 +1098,7 @@ export class GifCompressorEngine {
       const emittedDelays: number[] = [];
       const emittedKeyframes: boolean[] = [];
       let emitIndex = 0;
+      let sceneKeyframeEmitted = !paletteSwitched && !ch.isSceneStart;
 
       for (let i = 0; i < ch.end - ch.start; i++) {
         const fIdx = ch.start + i;
@@ -914,9 +1108,15 @@ export class GifCompressorEngine {
         }
         const keep = (framePlan.keepMask[fIdx] ?? 0) === 1;
         const prevOrig = fIdx > 0 ? scan.frames[fIdx - 1] : undefined;
-        const isKeyframe = fIdx === 0 || (sourceUsesBgRestore && (prevOrig?.disposal ?? 0) === 2);
+        const isKeyframe =
+          fIdx === 0 ||
+          (keep && !sceneKeyframeEmitted) ||
+          (sourceUsesBgRestore && (prevOrig?.disposal ?? 0) === 2);
 
         if (keep) {
+          if (isKeyframe) {
+            sceneKeyframeEmitted = true;
+          }
           emittedDelays.push(framePlan.adjustedDelayCs[fIdx] ?? 10);
           emittedKeyframes.push(isKeyframe);
           frameInputs.push({
@@ -972,6 +1172,7 @@ export class GifCompressorEngine {
         emittedDelays,
         emittedKeyframes,
         sourceUsesBgRestore,
+        ch.useLct,
       );
       emittedFrameCount += descs.length;
 
@@ -984,12 +1185,13 @@ export class GifCompressorEngine {
       }
 
       const chunkIndexCaptured = cIdx;
+      const sceneIdCaptured = ch.sceneId;
       const lambdaCaptured = steer.lambdaLossy;
       const encodePromise = this.workers
         .encodeChunk(
           gpuOut.pixels,
           descs,
-          paletteRgb,
+          scenePaletteRgb,
           baseParams.tableSize,
           transparentIdx,
           lambdaCaptured,
@@ -1003,6 +1205,7 @@ export class GifCompressorEngine {
           if (pixelsForRetention) {
             retainedChunks.push({
               chunkIndex: chunkIndexCaptured,
+              sceneId: sceneIdCaptured,
               pixels: pixelsForRetention,
               descs,
               encodedBytes: encoded.byteLength,
@@ -1132,6 +1335,7 @@ export class GifCompressorEngine {
     delaysCs: readonly number[],
     isKeyframes: readonly boolean[],
     sourceUsesBgRestore: boolean,
+    embedLct: boolean,
   ): FrameEncodeDescriptor[] {
     const frameByteStride = gpuOut.outStrideBytes * gpuOut.outHeight;
     const descs: FrameEncodeDescriptor[] = [];
@@ -1164,7 +1368,7 @@ export class GifCompressorEngine {
           height: 1,
           delayCs,
           disposal: 1,
-          embedLct: false,
+          embedLct,
         });
         continue;
       }
@@ -1181,7 +1385,8 @@ export class GifCompressorEngine {
       const height = Math.max(1, maxY - top + 1);
 
       const nextIsKf = isKeyframes[i + 1] ?? false;
-      const disposal = sourceUsesBgRestore && nextIsKf ? 2 : 1;
+      const nextHasOpaqueToTrans = (gpuOut.stats[i + 1]?.opaqueToTransCount ?? 0) > 0;
+      const disposal = (sourceUsesBgRestore && nextIsKf) || nextHasOpaqueToTrans ? 2 : 1;
 
       descs.push({
         frameBaseOffset: i * frameByteStride,
@@ -1192,7 +1397,7 @@ export class GifCompressorEngine {
         height,
         delayCs,
         disposal,
-        embedLct: false,
+        embedLct,
       });
     }
 

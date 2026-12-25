@@ -109,15 +109,137 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /**
- * Fused WebGPU Compute Kernel:
- *   1. Crisp area/box-tent downscale (or exact 1:1 read) from composited RGBA canvas
+ * Build the fused WebGPU Compute Kernel (optionally enabling native `shader-f16` and `subgroups`
+ * when supported by the hardware GPU):
+ *   1. Crisp Mitchell-Netravali (B=1/3, C=1/3) downscale (or exact 1:1 read) from composited canvas
  *   2. Exact sRGB -> Oklab perceptual conversion
- *   3. Temporal deadband snapping against actual displayed quantized canvas (zero ghosting!)
- *   4. Temporally-stable 4x4 Bayer ordered dithering + shared-memory Oklab palette search
+ *   3. Temporal deadband snapping against actual displayed quantized canvas (zero ghosting)
+ *   4. Single-pass flat-region-gated 8x8 Bayer ordered dithering + shared-memory Oklab palette search
+ *      (uses scaled `vec3<f16>` when `shader-f16` is available for 2x ALU throughput & half shared mem)
  *   5. 4-pixels-per-thread packed u8 output (zero race, 4x smaller readback)
- *   6. Workgroup-reduced atomic dirty bounding-box & transparency-transition counter
+ *   6. Subgroup + workgroup reduced atomic dirty bounding-box & transparency-transition counter
  */
-const RESIZE_QUANTIZE_WGSL = /* wgsl */ `
+function buildResizeQuantizeWgsl(useF16: boolean, useSubgroups: boolean): string {
+  const enables = [useF16 ? 'enable f16;' : '', useSubgroups ? 'enable subgroups;' : '']
+    .filter((line) => line.length > 0)
+    .join('\n');
+
+  const palElemType = useF16 ? 'vec4<f16>' : 'vec4<f32>';
+  const loadPalExpr = useF16
+    ? 'vec4<f16>(vec3<f16>(paletteOklab[i].xyz * 8.0), f16(0.0))'
+    : 'paletteOklab[i]';
+
+  const searchFn = useF16
+    ? /* wgsl */ `
+fn findBestPalette(lab: vec3<f32>, dithered: vec3<f32>, count: u32, useDither: bool) -> u32 {
+  let exactF16 = vec3<f16>(lab * 8.0);
+  let dithF16 = vec3<f16>(dithered * 8.0);
+
+  var bestExactIdx = 0u;
+  var bestExactD2 = f16(60000.0);
+  var bestDithIdx = 0u;
+  var bestDithD2 = f16(60000.0);
+
+  for (var i = 0u; i < count; i += 1u) {
+    let p = wgPalette[i].xyz;
+    let de = exactF16 - p;
+    let d2e = dot(de, de);
+    if (d2e < bestExactD2) {
+      bestExactD2 = d2e;
+      bestExactIdx = i;
+    }
+    if (useDither) {
+      let dd = dithF16 - p;
+      let d2d = dot(dd, dd);
+      if (d2d < bestDithD2) {
+        bestDithD2 = d2d;
+        bestDithIdx = i;
+      }
+    }
+  }
+
+  // Gate dithering: flat solid colors within ΔE < 0.009 (scaled^2 = 0.0052) stay clean & solid!
+  if (!useDither || bestExactD2 < f16(0.0052)) {
+    return bestExactIdx;
+  }
+  return bestDithIdx;
+}
+`
+    : /* wgsl */ `
+fn findBestPalette(lab: vec3<f32>, dithered: vec3<f32>, count: u32, useDither: bool) -> u32 {
+  var bestExactIdx = 0u;
+  var bestExactD2 = 1e9;
+  var bestDithIdx = 0u;
+  var bestDithD2 = 1e9;
+
+  for (var i = 0u; i < count; i += 1u) {
+    let p = wgPalette[i].xyz;
+    let de = lab - p;
+    let d2e = dot(de, de);
+    if (d2e < bestExactD2) {
+      bestExactD2 = d2e;
+      bestExactIdx = i;
+    }
+    if (useDither) {
+      let dd = dithered - p;
+      let d2d = dot(dd, dd);
+      if (d2d < bestDithD2) {
+        bestDithD2 = d2d;
+        bestDithIdx = i;
+      }
+    }
+  }
+
+  // Gate dithering: flat solid colors within ΔE < 0.009 (d2 < 0.000081) stay clean & solid!
+  if (!useDither || bestExactD2 < 0.000081) {
+    return bestExactIdx;
+  }
+  return bestDithIdx;
+}
+`;
+
+  const dispLabLookup = useF16
+    ? 'vec3<f32>(wgPalette[prevIdx].xyz) * 0.125'
+    : 'wgPalette[prevIdx].xyz';
+
+  const reduceBlock = useSubgroups
+    ? /* wgsl */ `
+  let sgMinX = subgroupMin(localMinX);
+  let sgMaxX = subgroupMax(localMaxX);
+  let sgMinY = subgroupMin(localMinY);
+  let sgMaxY = subgroupMax(localMaxY);
+  let sgChanged = subgroupAdd(localChanged);
+  let sgO2T = subgroupAdd(localO2T);
+
+  if (subgroupElect()) {
+    if (sgChanged > 0u) {
+      atomicMin(&wgMinX, sgMinX);
+      atomicMax(&wgMaxX, sgMaxX);
+      atomicMin(&wgMinY, sgMinY);
+      atomicMax(&wgMaxY, sgMaxY);
+      atomicAdd(&wgChanged, sgChanged);
+    }
+    if (sgO2T > 0u) {
+      atomicAdd(&wgOpaqueToTrans, sgO2T);
+    }
+  }
+`
+    : /* wgsl */ `
+  if (localChanged > 0u) {
+    atomicMin(&wgMinX, localMinX);
+    atomicMax(&wgMaxX, localMaxX);
+    atomicMin(&wgMinY, localMinY);
+    atomicMax(&wgMaxY, localMaxY);
+    atomicAdd(&wgChanged, localChanged);
+  }
+  if (localO2T > 0u) {
+    atomicAdd(&wgOpaqueToTrans, localO2T);
+  }
+`;
+
+  return /* wgsl */ `
+${enables}
+
 struct QuantParams {
   srcW: u32,
   srcH: u32,
@@ -149,7 +271,7 @@ struct FrameStatAtomics {
 @group(0) @binding(4) var<storage, read_write> outFrames: array<u32>;
 @group(0) @binding(5) var<storage, read_write> frameStats: array<FrameStatAtomics>;
 
-var<workgroup> wgPalette: array<vec4<f32>, 256>;
+var<workgroup> wgPalette: array<${palElemType}, 256>;
 var<workgroup> wgMinX: atomic<u32>;
 var<workgroup> wgMinY: atomic<u32>;
 var<workgroup> wgMaxX: atomic<u32>;
@@ -157,11 +279,16 @@ var<workgroup> wgMaxY: atomic<u32>;
 var<workgroup> wgChanged: atomic<u32>;
 var<workgroup> wgOpaqueToTrans: atomic<u32>;
 
-var<private> BAYER4: array<f32, 16> = array<f32, 16>(
-  -0.46875,  0.03125, -0.34375,  0.15625,
-   0.28125, -0.21875,  0.40625, -0.09375,
-  -0.28125,  0.21875, -0.40625,  0.09375,
-   0.46875, -0.03125,  0.34375, -0.15625
+// Zero-mean 8x8 Bayer ordered dithering matrix in [-0.492, +0.492] (LZW-friendly periodic pattern)
+var<private> BAYER8: array<f32, 64> = array<f32, 64>(
+  -0.4921875,  0.0078125, -0.3671875,  0.1328125, -0.4609375,  0.0390625, -0.3359375,  0.1640625,
+   0.2578125, -0.2421875,  0.3828125, -0.1171875,  0.2890625, -0.2109375,  0.4140625, -0.0859375,
+  -0.3046875,  0.1953125, -0.4296875,  0.0703125, -0.2734375,  0.2265625, -0.3984375,  0.1015625,
+   0.4453125, -0.0546875,  0.3203125, -0.1796875,  0.4765625, -0.0234375,  0.3515625, -0.1484375,
+  -0.4453125,  0.0546875, -0.3203125,  0.1796875, -0.4765625,  0.0234375, -0.3515625,  0.1484375,
+   0.3046875, -0.1953125,  0.4296875, -0.0703125,  0.2734375, -0.2265625,  0.3984375, -0.1015625,
+  -0.2578125,  0.2421875, -0.3828125,  0.1171875, -0.2890625,  0.2109375, -0.4140625,  0.0859375,
+   0.4921875, -0.0078125,  0.3671875, -0.1328125,  0.4609375, -0.0390625,  0.3359375, -0.1640625
 );
 
 fn srgbToLinear(c: f32) -> f32 {
@@ -207,6 +334,18 @@ fn unpackRgba(p: u32) -> vec4<f32> {
   );
 }
 
+// Mitchell-Netravali cubic kernel (B = 1/3, C = 1/3): crisp edges, low ringing
+fn mitchell(xRaw: f32) -> f32 {
+  let x = abs(xRaw);
+  if (x < 1.0) {
+    return ((7.0 / 6.0) * x - 2.0) * x * x + (8.0 / 9.0);
+  }
+  if (x < 2.0) {
+    return (((-7.0 / 18.0) * x + 2.0) * x - (10.0 / 3.0)) * x + (16.0 / 9.0);
+  }
+  return 0.0;
+}
+
 fn sampleCanvas(ox: u32, oy: u32) -> vec4<f32> {
   if (params.outW == params.srcW && params.outH == params.srcH) {
     return unpackRgba(canvas[oy * params.srcW + ox]);
@@ -214,19 +353,22 @@ fn sampleCanvas(ox: u32, oy: u32) -> vec4<f32> {
 
   let scaleX = f32(params.srcW) / f32(params.outW);
   let scaleY = f32(params.srcH) / f32(params.outH);
-  let sx0 = f32(ox) * scaleX;
-  let sy0 = f32(oy) * scaleY;
-  let sx1 = f32(ox + 1u) * scaleX;
-  let sy1 = f32(oy + 1u) * scaleY;
+  let cx = (f32(ox) + 0.5) * scaleX - 0.5;
+  let cy = (f32(oy) + 0.5) * scaleY - 0.5;
 
-  let xStart = u32(floor(sx0));
-  let yStart = u32(floor(sy0));
-  let xEnd = max(xStart, min(params.srcW - 1u, u32(ceil(sx1)) - 1u));
-  let yEnd = max(yStart, min(params.srcH - 1u, u32(ceil(sy1)) - 1u));
+  let invFilterX = 1.0 / max(1.0, scaleX);
+  let invFilterY = 1.0 / max(1.0, scaleY);
+  let radX = 2.0 * max(1.0, scaleX);
+  let radY = 2.0 * max(1.0, scaleY);
 
-  // Clamp sampling footprint to <= 5x5 for bounded sub-millisecond latency at extreme downscales
-  let stepX = max(1u, (xEnd - xStart + 1u + 4u) / 5u);
-  let stepY = max(1u, (yEnd - yStart + 1u + 4u) / 5u);
+  let xStart = u32(max(0.0, floor(cx - radX)));
+  let yStart = u32(max(0.0, floor(cy - radY)));
+  let xEnd = max(xStart, min(params.srcW - 1u, u32(max(0.0, ceil(cx + radX)))));
+  let yEnd = max(yStart, min(params.srcH - 1u, u32(max(0.0, ceil(cy + radY)))));
+
+  // Keep tap footprint bounded (<= 6x6) even for extreme downscales
+  let stepX = max(1u, (xEnd - xStart + 1u + 5u) / 6u);
+  let stepY = max(1u, (yEnd - yStart + 1u + 5u) / 6u);
 
   var accRgb = vec3<f32>(0.0);
   var accA = 0.0;
@@ -235,51 +377,41 @@ fn sampleCanvas(ox: u32, oy: u32) -> vec4<f32> {
   var sy = yStart;
   loop {
     if (sy > yEnd) { break; }
-    let wy = min(f32(sy + 1u), sy1) - max(f32(sy), sy0);
-    let wySafe = max(wy, 0.001);
-    var sx = xStart;
-    loop {
-      if (sx > xEnd) { break; }
-      let wx = min(f32(sx + 1u), sx1) - max(f32(sx), sx0);
-      let w = max(wx, 0.001) * wySafe;
-      let c = unpackRgba(canvas[sy * params.srcW + sx]);
-      accRgb += c.rgb * (c.a * w);
-      accA += c.a * w;
-      totalW += w;
-      sx += stepX;
+    let wy = mitchell((f32(sy) - cy) * invFilterY);
+    if (wy != 0.0) {
+      var sx = xStart;
+      loop {
+        if (sx > xEnd) { break; }
+        let wx = mitchell((f32(sx) - cx) * invFilterX);
+        let w = wx * wy;
+        if (w != 0.0) {
+          let c = unpackRgba(canvas[sy * params.srcW + sx]);
+          accRgb += c.rgb * (c.a * w);
+          accA += c.a * w;
+          totalW += w;
+        }
+        sx += stepX;
+      }
     }
     sy += stepY;
   }
 
-  let avgA = accA / max(totalW, 0.0001);
+  let avgA = accA / max(abs(totalW), 0.0001);
   if (avgA < 0.5) {
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
   }
-  return vec4<f32>(accRgb / max(accA, 0.0001), 1.0);
+  return vec4<f32>(clamp(accRgb / max(abs(accA), 0.0001), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-fn findNearestPalette(targetLab: vec3<f32>, count: u32) -> u32 {
-  var bestIdx = 0u;
-  var bestDist = 1e9;
-  for (var i = 0u; i < count; i += 1u) {
-    let diff = targetLab - wgPalette[i].xyz;
-    let d2 = dot(diff, diff);
-    if (d2 < bestDist) {
-      bestDist = d2;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
-}
+${searchFn}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(
   @builtin(global_invocation_id) gid: vec3<u32>,
   @builtin(local_invocation_index) lid: u32
 ) {
-  // Collaboratively load palette into fast workgroup shared memory (64 threads x 4 = 256 entries)
   for (var i = lid; i < 256u; i += 64u) {
-    wgPalette[i] = paletteOklab[i];
+    wgPalette[i] = ${loadPalExpr};
   }
   if (lid == 0u) {
     atomicStore(&wgMinX, 0xFFFFu);
@@ -297,6 +429,8 @@ fn main(
 
   var localMinX = 0xFFFFu;
   var localMaxX = 0u;
+  var localMinY = 0xFFFFu;
+  var localMaxY = 0u;
   var localChanged = 0u;
   var localO2T = 0u;
 
@@ -309,6 +443,7 @@ fn main(
     let trans = params.transparentIdx;
     let keyframe = params.isKeyframe != 0u;
     let numColors = params.numOpaqueColors;
+    let useDither = params.ditherStrength > 0.0005;
 
     for (var lane = 0u; lane < 4u; lane += 1u) {
       let x = xWord * 4u + lane;
@@ -326,7 +461,6 @@ fn main(
       var nextDispIdx = prevIdx;
 
       if (rgba.a < 0.5) {
-        // True transparent pixel in source
         if (!keyframe && prevIdx != trans) {
           localO2T += 1u;
         }
@@ -336,8 +470,8 @@ fn main(
         let lab = rgbToOklab(rgba.rgb);
         var snapped = false;
 
-        if (!keyframe && prevIdx != trans && prevIdx < numColors) {
-          let dispLab = wgPalette[prevIdx].xyz;
+        if (!keyframe && prevIdx != trans && prevIdx < numColors && params.tauTempSq > 0.0) {
+          let dispLab = ${dispLabLookup};
           let diff = lab - dispLab;
           if (dot(diff, diff) <= params.tauTempSq) {
             snapped = true;
@@ -347,13 +481,13 @@ fn main(
         }
 
         if (!snapped) {
-          let bayer = BAYER4[((y & 3u) << 2u) | (x & 3u)] * params.ditherStrength;
+          let bayer = BAYER8[((y & 7u) << 3u) | (x & 7u)] * params.ditherStrength;
           let dithered = vec3<f32>(
             clamp(lab.x + bayer, 0.0, 1.0),
-            lab.y + bayer * 0.35,
-            lab.z + bayer * 0.35
+            lab.y + bayer * 0.45,
+            lab.z + bayer * 0.45
           );
-          let best = findNearestPalette(dithered, numColors);
+          let best = findBestPalette(lab, dithered, numColors, useDither);
           if (!keyframe && best == prevIdx) {
             outIdx = trans;
             nextDispIdx = prevIdx;
@@ -375,16 +509,12 @@ fn main(
     outFrames[params.frameWordOffset + dispWordOffset] = outWord;
 
     if (localChanged > 0u) {
-      atomicMin(&wgMinX, localMinX);
-      atomicMax(&wgMaxX, localMaxX);
-      atomicMin(&wgMinY, y);
-      atomicMax(&wgMaxY, y);
-      atomicAdd(&wgChanged, localChanged);
-    }
-    if (localO2T > 0u) {
-      atomicAdd(&wgOpaqueToTrans, localO2T);
+      localMinY = y;
+      localMaxY = y;
     }
   }
+
+  ${reduceBlock}
 
   workgroupBarrier();
 
@@ -405,6 +535,7 @@ fn main(
   }
 }
 `;
+}
 
 function alignUp(value: number, alignment: number): number {
   return Math.ceil(value / alignment) * alignment;
@@ -584,10 +715,12 @@ export class GpuGifPipeline {
       return mod;
     };
 
+    const quantizeWgsl = buildResizeQuantizeWgsl(hasF16, hasSubgroups);
+
     const [compositeMod, clearRectMod, quantizeMod] = await Promise.all([
       compileModule('composite', COMPOSITE_WGSL),
       compileModule('clearRect', CLEAR_RECT_WGSL),
-      compileModule('resizeQuantize', RESIZE_QUANTIZE_WGSL),
+      compileModule('resizeQuantize', quantizeWgsl),
     ]);
 
     const [compositePipeline, clearRectPipeline, quantizePipeline] = await Promise.all([

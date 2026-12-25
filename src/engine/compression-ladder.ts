@@ -41,11 +41,14 @@ export function computeScaledDimensions(
 
 /**
  * Map a monotonic 1D quality compression index `u ∈ [0, 1]` and user priority mode
- * onto concrete compression parameters ordered by Rate-Distortion efficiency:
- *   0.00       -> lossless dirty-rect + dedup baseline
- *   0.00..0.28 -> GPU temporal stabilization + subtle Oklab lossy LZW (full res & FPS)
- *   0.28..0.60 -> stronger lossy LZW + palette trim (256->128->64) + gentle priority-biased fps/scale
- *   0.60..1.00 -> progressive downscaling, adaptive frame thinning, and 32->16 colors
+ * onto SSIM-optimal compression parameters:
+ *   - Keeps temporal deadband (`tauTemp`) in the noise-floor sweet spot (<= 0.020) so static
+ *     background jitter vanishes without smearing moving waves/edges.
+ *   - Keeps Lossy LZW (`lambdaLossy`) moderate (<= 0.056) to save bytes without horizontal streaks.
+ *   - Scales flat-region-gated 8x8 Bayer ordered dithering to palette step size to eliminate
+ *     gradient contour banding while keeping solid UI regions clean.
+ *   - Uses crisp Mitchell-Netravali downscaling + rich 128-256 color palettes longer before
+ *     dropping to 64/32 colors.
  */
 export function evaluateLadder(
   uRaw: number,
@@ -54,57 +57,58 @@ export function evaluateLadder(
 ): LadderPoint {
   const u = Math.max(0, Math.min(1, uRaw));
 
-  // 1. Temporal stabilization (Oklab ΔE) — massive win on static background shimmer
-  const tauTemp =
-    u <= 0.01
-      ? 0
-      : lerp(0.008, 0.032, smoothstep(0.01, 0.35, u)) + lerp(0.0, 0.068, smoothstep(0.35, 1.0, u));
+  // 1. Temporal stabilization (Oklab ΔE) — strictly capped to prevent moving-edge ghosting
+  const maxTau = priority === 'sharp' ? 0.026 : 0.02;
+  const tauTemp = u <= 0.01 ? 0 : lerp(0.006, maxTau, smoothstep(0.01, 0.75, u));
 
-  // 2. Perceptual Lossy LZW threshold (Oklab ΔE)
+  // 2. Perceptual Lossy LZW threshold (Oklab ΔE) — kept in high-SSIM perceptual zone
   const lambdaLossy =
     u <= 0.01
       ? 0
-      : lerp(0.012, 0.055, smoothstep(0.01, 0.4, u)) + lerp(0.0, 0.115, smoothstep(0.4, 1.0, u));
+      : lerp(0.008, 0.032, smoothstep(0.01, 0.6, u)) + lerp(0.0, 0.024, smoothstep(0.6, 1.0, u));
 
-  // 3. Palette table size (power of 2 -> directly shrinks LZW initial code bit width!)
+  // 3. Palette table size — keep 128-256 colors longer (clean Mitchell scale beats 64-color banding)
   let tableSize = 256;
   if (priority === 'sharp') {
-    if (u >= 0.88) tableSize = 16;
-    else if (u >= 0.68) tableSize = 32;
-    else if (u >= 0.46) tableSize = 64;
-    else if (u >= 0.24) tableSize = 128;
-  } else {
-    if (u >= 0.9) tableSize = 16;
-    else if (u >= 0.72) tableSize = 32;
-    else if (u >= 0.5) tableSize = 64;
+    if (u >= 0.92) tableSize = 16;
+    else if (u >= 0.78) tableSize = 32;
+    else if (u >= 0.58) tableSize = 64;
     else if (u >= 0.3) tableSize = 128;
+  } else {
+    if (u >= 0.94) tableSize = 16;
+    else if (u >= 0.84) tableSize = 32;
+    else if (u >= 0.64) tableSize = 64;
+    else if (u >= 0.28) tableSize = 128;
   }
 
-  // 4. Ordered Bayer dither attenuates as compression increases (noise destroys LZW!)
-  const ditherStrength = lerp(0.018, 0.002, smoothstep(0.0, 0.65, u));
+  // 4. Flat-region-gated 8x8 Bayer ordered dither scaled to palette quantization step
+  const baseDither =
+    tableSize >= 256 ? 0.022 : tableSize >= 128 ? 0.032 : tableSize >= 64 ? 0.042 : 0.05;
+  const ditherStrength = priority === 'sharp' ? baseDither * 0.75 : baseDither;
 
-  // 5 & 6. Priority-aware FPS thinning vs Spatial downscaling
+  // 5 & 6. Priority-aware FPS thinning vs crisp Mitchell-Netravali downscaling
   let fpsKeep = 1.0;
   let scale = 1.0;
 
   if (priority === 'sharp') {
     // Keep native resolution as long as possible; shed FPS earlier
     if (frameCount > 6) {
-      fpsKeep = lerp(1.0, 0.28, smoothstep(0.22, 0.95, u));
+      fpsKeep = lerp(1.0, 0.28, smoothstep(0.2, 0.95, u));
     }
-    scale = lerp(1.0, 0.35, smoothstep(0.58, 1.0, u));
+    scale = lerp(1.0, 0.36, smoothstep(0.56, 1.0, u));
   } else if (priority === 'smooth') {
     // Keep full frame rate as long as possible; downscale earlier
     if (frameCount > 8) {
-      fpsKeep = lerp(1.0, 0.45, smoothstep(0.65, 1.0, u));
+      fpsKeep = lerp(1.0, 0.45, smoothstep(0.66, 1.0, u));
     }
-    scale = lerp(1.0, 0.24, smoothstep(0.25, 1.0, u));
+    scale = lerp(1.0, 0.26, smoothstep(0.14, 1.0, u));
   } else {
-    // Auto / Balanced Pareto trade-off
+    // Balanced Pareto mix: crisp Mitchell downscale starts gently at u=0.16 so we preserve
+    // rich 128-256 color palettes and high SSIM instead of heavy lossy smearing
     if (frameCount > 6) {
-      fpsKeep = lerp(1.0, 0.3, smoothstep(0.36, 0.98, u));
+      fpsKeep = lerp(1.0, 0.32, smoothstep(0.28, 0.98, u));
     }
-    scale = lerp(1.0, 0.26, smoothstep(0.34, 1.0, u));
+    scale = lerp(1.0, 0.28, smoothstep(0.16, 1.0, u));
   }
 
   return {

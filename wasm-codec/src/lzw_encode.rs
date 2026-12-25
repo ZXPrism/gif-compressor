@@ -174,11 +174,15 @@ impl LzwEncoder {
         let mut err = Oklab::default();
         let mut col: usize = 1;
         let row_w = width.max(1);
+        // Cap consecutive fuzzy substitutions so Lossy LZW never smears flat streaks across edges
+        let mut fuzzy_streak: u8 = 0;
+        let max_fuzzy_streak: u8 = 4;
 
         for &raw_px in &pixels[1..] {
             if col >= row_w {
                 col = 0;
                 err = Oklab::default();
+                fuzzy_streak = 0;
             }
             col += 1;
 
@@ -187,6 +191,7 @@ impl LzwEncoder {
             // Never fuzz transparent pixels — keeps static background & transparency rock-solid
             if (px as i16) == trans_idx {
                 err = Oklab::default();
+                fuzzy_streak = 0;
                 if let Some(found) = self.lookup(prefix, px) {
                     prefix = found;
                 } else {
@@ -219,19 +224,22 @@ impl LzwEncoder {
             };
 
             // 1. Try exact pixel match first if already in dictionary and within tolerance
-            let mut matched: Option<(u16, u8)> = None;
+            let mut matched: Option<(u16, u8, bool)> = None;
             if let Some(found) = self.lookup(prefix, px) {
                 let d2 = oklab_dist_sq(target, orig);
                 if d2 <= max_err_sq {
-                    matched = Some((found, px));
+                    matched = Some((found, px, false));
                 }
             }
 
-            // 2. Otherwise search precomputed perceptual neighbors that extend the LZW run!
-            if matched.is_none() {
+            // 2. Otherwise search precomputed perceptual neighbors that extend the LZW run,
+            //    tightening tolerance as consecutive fuzzy substitutions grow to prevent streaking!
+            if matched.is_none() && fuzzy_streak < max_fuzzy_streak {
+                let streak_decay = 1.0 - (fuzzy_streak as f32) * 0.2;
+                let eff_err_sq = max_err_sq * streak_decay * streak_decay;
                 let n_count = lut.neighbor_counts[px as usize] as usize;
                 let nbrs = &lut.neighbors[px as usize];
-                let mut best_d2 = max_err_sq;
+                let mut best_d2 = eff_err_sq;
                 for &cand in &nbrs[..n_count] {
                     if cand > max_pixel {
                         continue;
@@ -240,9 +248,8 @@ impl LzwEncoder {
                     if d2 <= best_d2 {
                         if let Some(found) = self.lookup(prefix, cand) {
                             best_d2 = d2;
-                            matched = Some((found, cand));
-                            // Neighbors are sorted by proximity; first tight hit is usually great
-                            if d2 <= max_err_sq * 0.25 {
+                            matched = Some((found, cand, true));
+                            if d2 <= eff_err_sq * 0.25 {
                                 break;
                             }
                         }
@@ -250,14 +257,19 @@ impl LzwEncoder {
                 }
             }
 
-            if let Some((found_code, chosen_px)) = matched {
+            if let Some((found_code, chosen_px, was_fuzzy)) = matched {
                 prefix = found_code;
+                if was_fuzzy {
+                    fuzzy_streak = fuzzy_streak.saturating_add(1);
+                } else {
+                    fuzzy_streak = 0;
+                }
                 let chosen = lut.oklab[chosen_px as usize];
-                // Damped error diffusion (0.55 damping prevents runaway edge ringing)
+                // Error diffusion preserves local brightness/structure (key for SSIM!)
                 err = Oklab {
-                    l: ((target.l - chosen.l) * 0.55).clamp(-lambda, lambda),
-                    a: ((target.a - chosen.a) * 0.55).clamp(-lambda, lambda),
-                    b: ((target.b - chosen.b) * 0.55).clamp(-lambda, lambda),
+                    l: ((target.l - chosen.l) * 0.65).clamp(-lambda, lambda),
+                    a: ((target.a - chosen.a) * 0.65).clamp(-lambda, lambda),
+                    b: ((target.b - chosen.b) * 0.65).clamp(-lambda, lambda),
                 };
             } else {
                 // Emit current prefix and start a fresh run with the true pixel
@@ -278,6 +290,7 @@ impl LzwEncoder {
                 }
                 prefix = px as u16;
                 err = Oklab::default();
+                fuzzy_streak = 0;
             }
         }
 

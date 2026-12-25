@@ -134,6 +134,7 @@ export function extrapolateFullGifBytes(options: {
   readonly burstTotalFrames: number;
   readonly headerBytes: number;
   readonly fpsKeep: number;
+  readonly burstAlreadyThinned?: boolean;
 }): number {
   const {
     scan,
@@ -143,14 +144,14 @@ export function extrapolateFullGifBytes(options: {
     burstTotalFrames,
     headerBytes,
     fpsKeep,
+    burstAlreadyThinned = false,
   } = options;
 
-  if (burstTotalFrames >= scan.frameCount && fpsKeep >= 0.99) {
+  if (burstTotalFrames >= scan.frameCount && (burstAlreadyThinned || fpsKeep >= 0.99)) {
     return Math.round(headerBytes + burstEncodedBytes + 1);
   }
 
-  // Extra artificial keyframes beyond frame 0 are slightly heavier than delta frames;
-  // use a conservative normalization so we avoid under-predicting full-GIF size.
+  // Extra artificial keyframes beyond frame 0 are slightly heavier than delta frames
   const extraKeyframes = Math.max(0, burstKeyframeCount - 1);
   const effectiveBurstWeight = burstTotalFrames + extraKeyframes * 0.15;
   const correctedBurstBytes =
@@ -159,14 +160,12 @@ export function extrapolateFullGifBytes(options: {
       : burstEncodedBytes;
 
   // Blend byte-weighted scaling (70%) with frame-count scaling (30%) for stability
-  // across GIFs with wildly varying frame sizes.
   const byteRatio = scan.totalOrigFrameBytes / Math.max(1, plan.totalBurstOrigBytes);
   const frameRatio = scan.frameCount / Math.max(1, burstTotalFrames);
   const blendedScale = byteRatio * 0.7 + frameRatio * 0.3;
 
-  // Frame thinning reduces total frame count, though each kept delta frame is larger
-  // because inter-frame motion gap widens (~fpsKeep^0.75 empirically for GIF deltas).
-  const fpsFactor = fpsKeep >= 0.99 ? 1.0 : Math.pow(Math.max(0.15, fpsKeep), 0.75);
+  const fpsFactor =
+    burstAlreadyThinned || fpsKeep >= 0.99 ? 1.0 : Math.pow(Math.max(0.15, fpsKeep), 0.75);
 
   return Math.round(headerBytes + correctedBurstBytes * blendedScale * fpsFactor + 1);
 }
@@ -174,8 +173,8 @@ export function extrapolateFullGifBytes(options: {
 /**
  * Single-pass VBV-style closed-loop rate controller across GOP chunks.
  * Locks structural parameters (resolution, FPS, palette) globally while smoothly steering
- * continuous parameters (`lambdaLossy` and `tauTemp`) chunk-by-chunk to land inside
- * [0.92 * targetBytes, 0.99 * targetBytes] on Pass 1.
+ * continuous parameters (`lambdaLossy` and `tauTemp`) within SSIM-safe envelopes so Pass 1
+ * lands cleanly under target without introducing streaking or motion smear.
  */
 export class ChunkRateController {
   private readonly chunkBudgets: readonly number[];
@@ -204,9 +203,9 @@ export class ChunkRateController {
 
     this.baseLambda = options.baseParams.lambdaLossy;
     this.baseTauTemp = options.baseParams.tauTemp;
-    // Allow bounded headroom so visual consistency never abruptly collapses
-    this.maxLambda = Math.min(0.22, Math.max(0.06, this.baseLambda * 2.1 + 0.035));
-    this.maxTauTemp = Math.min(0.13, Math.max(0.035, this.baseTauTemp * 1.9 + 0.02));
+    // Keep feedback actuators strictly inside SSIM-safe bounds
+    this.maxLambda = Math.min(0.085, Math.max(0.035, this.baseLambda * 1.85 + 0.02));
+    this.maxTauTemp = Math.min(0.028, Math.max(0.012, this.baseTauTemp * 1.45 + 0.006));
     this.currentLambda = this.baseLambda;
     this.currentTauTemp = this.baseTauTemp;
   }

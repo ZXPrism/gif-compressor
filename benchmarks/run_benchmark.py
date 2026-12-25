@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -258,6 +259,21 @@ def run_ffmpeg_reference(
     return last_size, (time.perf_counter() - t0) * 1000.0
 
 
+def is_software_gpu_label(label: str) -> bool:
+    lower = label.lower()
+    return any(
+        token in lower
+        for token in (
+            "swiftshader",
+            "llvmpipe",
+            "lavapipe",
+            "microsoft basic render",
+            "software",
+            "warp",
+        )
+    )
+
+
 def run_browser_cases(
     case_specs: list[dict[str, Any]],
     browser_executable: str | None = None,
@@ -365,15 +381,16 @@ def run_browser_cases(
                     except subprocess.TimeoutExpired:
                         proc.kill()
         else:
-            # Default portable path: Playwright-managed Chromium (works across Linux/macOS/Windows/CI)
+            # Default portable path: full Playwright Chromium (--headless=new) for real hardware GPU
+            launch_args = ["--enable-unsafe-webgpu", "--ignore-gpu-blocklist"]
+            if sys.platform.startswith("linux"):
+                launch_args.append("--enable-features=Vulkan")
+
             with sync_playwright() as p:
                 browser = p.chromium.launch(
+                    channel="chromium",
                     headless=True,
-                    args=[
-                        "--enable-unsafe-webgpu",
-                        "--ignore-gpu-blocklist",
-                        "--enable-features=Vulkan",
-                    ],
+                    args=launch_args,
                 )
                 try:
                     page = browser.new_page()
@@ -403,6 +420,11 @@ def main() -> None:
         "--browser-path",
         default=os.environ.get("CHROME_BIN"),
         help="Optional path to a local Chromium/Chrome binary (defaults to Playwright Chromium)",
+    )
+    parser.add_argument(
+        "--allow-software-gpu",
+        action="store_true",
+        help="Allow running on software WebGPU adapters (e.g., SwiftShader in GPU-less CI)",
     )
     parser.add_argument("--only", nargs="*", help="Only run specific case IDs")
     args = parser.parse_args()
@@ -435,7 +457,14 @@ def main() -> None:
         raise RuntimeError(f"Browser benchmark failed:\n{json.dumps(browser_out, indent=2)}")
 
     init_info = browser_out["init"]
-    print(f"[bench] Runtime: {init_info['pill']} ({init_info['gpu']})", flush=True)
+    gpu_label = str(init_info.get("gpu") or "")
+    print(f"[bench] Runtime: {init_info['pill']} ({gpu_label})", flush=True)
+    if is_software_gpu_label(gpu_label) and not args.allow_software_gpu:
+        raise RuntimeError(
+            f"Refusing untrustworthy software WebGPU adapter: {gpu_label!r}. "
+            "Run natively on a hardware GPU OS (Windows/macOS/Linux with Vulkan) "
+            "or pass --allow-software-gpu explicitly for GPU-less CI."
+        )
 
     ffmpeg_bin = None if args.skip_ffmpeg_ref else get_ffmpeg_exe()
 

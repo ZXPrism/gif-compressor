@@ -27,7 +27,12 @@ uv run python benchmarks/run_benchmark.py --regen-fixtures
 
 # Use a specific local Chromium/Chrome binary (e.g., hardware GPU browser)
 CHROME_BIN=/path/to/chrome uv run python benchmarks/run_benchmark.py
+
+# Explicitly allow software WebGPU (SwiftShader) in GPU-less CI environments
+uv run python benchmarks/run_benchmark.py --allow-software-gpu
 ```
+
+By default, the suite **refuses software WebGPU adapters** (e.g. SwiftShader / Lavapipe / WARP) so speed benchmarks always reflect real hardware GPU execution.
 
 If `ffmpeg` is available on `PATH`, the suite also runs a side-by-side FFmpeg reference baseline automatically (pass `--skip-ffmpeg-ref` to skip).
 

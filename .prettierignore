@@ -1,0 +1,10 @@
+dist/
+node_modules/
+wasm-codec/target/
+public/codec.wasm
+pnpm-lock.yaml
+uv.lock
+.venv/
+benchmarks/fixtures/
+benchmarks/results/
+.ruff_cache/

@@ -2,22 +2,15 @@ import { type CompatibilityViewModel, runCompatibilityCheck } from '../engine/co
 import type { GifCompressorEngine, ProgressEvent } from '../engine/compressor';
 import type { CompressionResult, GifScanInfo, ProbeReport, QualityPriority } from '../types/gif';
 import { renderCompatibilityView } from './compatibility-view';
-import { generateSyntheticGif, SYNTHETIC_PRESETS } from './synthetic-gif';
 
-interface PresetTarget {
+interface EstimateMetricBar {
+  readonly id: 'size' | 'resolution' | 'fps' | 'colors';
   readonly label: string;
-  readonly getBytes: (inputBytes: number) => number;
+  readonly valueText: string;
+  readonly keepPct: number;
+  readonly deltaText: string;
+  readonly tone: 'saving' | 'tradeoff' | 'unchanged';
 }
-
-const TARGET_PRESETS: readonly PresetTarget[] = [
-  { label: '1 MB', getBytes: () => 1 * 1024 * 1024 },
-  { label: '2 MB', getBytes: () => 2 * 1024 * 1024 },
-  { label: '5 MB', getBytes: () => 5 * 1024 * 1024 },
-  { label: '8 MB', getBytes: () => 8 * 1024 * 1024 },
-  { label: '10 MB', getBytes: () => 10 * 1024 * 1024 },
-  { label: '50%', getBytes: (inBytes) => Math.round(inBytes * 0.5) },
-  { label: '25%', getBytes: (inBytes) => Math.round(inBytes * 0.25) },
-];
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) {
@@ -27,13 +20,6 @@ function formatBytes(bytes: number): string {
     return `${(bytes / 1024).toFixed(1)} KB`;
   }
   return `${bytes} B`;
-}
-
-function formatMs(ms: number): string {
-  if (ms >= 1000) {
-    return `${(ms / 1000).toFixed(2)} s`;
-  }
-  return `${Math.round(ms)} ms`;
 }
 
 function escapeHtml(text: string): string {
@@ -205,25 +191,6 @@ export class GifCompressorApp {
     this.render();
   }
 
-  private async handleGenerateSample(kind: 'demo' | 'heavy'): Promise<void> {
-    if (!this.engine || this.busyMessage) {
-      return;
-    }
-    const preset = SYNTHETIC_PRESETS[kind];
-    this.busyMessage = `Generating ${preset.width}×${preset.height} (${preset.frames} frames) test GIF…`;
-    this.progressFraction = 0.25;
-    this.render();
-
-    try {
-      const { fileName, bytes } = await generateSyntheticGif(this.engine, preset);
-      await this.loadGifBytes(fileName, bytes);
-    } catch (err: unknown) {
-      this.busyMessage = null;
-      this.engineError = err instanceof Error ? err.message : String(err);
-      this.render();
-    }
-  }
-
   private handleDownload(): void {
     if (!this.outputUrl || !this.result) {
       return;
@@ -264,18 +231,153 @@ export class GifCompressorApp {
     }
   }
 
+  private getOriginalColorCount(scan: GifScanInfo): number {
+    let maxColors = scan.gctSize;
+    for (const f of scan.frames) {
+      if (f.lctSize > maxColors) {
+        maxColors = f.lctSize;
+      }
+    }
+    return Math.max(2, maxColors || 256);
+  }
+
+  private buildEstimateBars(scan: GifScanInfo): readonly EstimateMetricBar[] {
+    const pred = this.engine?.predictForTarget(this.targetBytes, this.priority) ?? null;
+
+    const sizeKeepPct = Math.max(
+      0,
+      Math.min(100, Math.round((this.targetBytes / Math.max(1, scan.fileBytes)) * 100)),
+    );
+    const sizeDeltaBytes = Math.max(0, scan.fileBytes - this.targetBytes);
+    const sizeDropPct = Math.max(0, 100 - sizeKeepPct);
+
+    const bars: EstimateMetricBar[] = [
+      {
+        id: 'size',
+        label: 'Size',
+        valueText: `${formatBytes(this.targetBytes)} / ${formatBytes(scan.fileBytes)}`,
+        keepPct: sizeKeepPct,
+        deltaText:
+          sizeDropPct > 0 ? `−${sizeDropPct}% (−${formatBytes(sizeDeltaBytes)})` : 'Unchanged',
+        tone: sizeDropPct > 0 ? 'saving' : 'unchanged',
+      },
+    ];
+
+    if (!pred) {
+      return bars;
+    }
+
+    const resUnchanged = pred.outWidth === scan.width && pred.outHeight === scan.height;
+    const resKeepPct = resUnchanged
+      ? 100
+      : Math.max(1, Math.min(100, Math.round((pred.outWidth / Math.max(1, scan.width)) * 100)));
+    const resDropPct = Math.max(0, 100 - resKeepPct);
+    bars.push({
+      id: 'resolution',
+      label: 'Resolution',
+      valueText: `${pred.outWidth}×${pred.outHeight} / ${scan.width}×${scan.height}`,
+      keepPct: resKeepPct,
+      deltaText: resUnchanged ? 'Unchanged' : `−${resDropPct}%`,
+      tone: resUnchanged ? 'unchanged' : 'tradeoff',
+    });
+
+    const origFps = Math.max(0.1, scan.avgFps);
+    const fpsDelta = Math.max(0, Math.round((origFps - pred.outFps) * 10) / 10);
+    const fpsUnchanged = fpsDelta < 0.1;
+    const fpsKeepPct = fpsUnchanged
+      ? 100
+      : Math.max(1, Math.min(100, Math.round((pred.outFps / origFps) * 100)));
+    const fpsDropPct = Math.max(0, 100 - fpsKeepPct);
+    bars.push({
+      id: 'fps',
+      label: 'Frame Rate',
+      valueText: `${pred.outFps} fps / ${scan.avgFps} fps`,
+      keepPct: fpsKeepPct,
+      deltaText: fpsUnchanged ? 'Unchanged' : `−${fpsDropPct}% (−${fpsDelta.toFixed(1)} fps)`,
+      tone: fpsUnchanged ? 'unchanged' : 'tradeoff',
+    });
+
+    const origColors = this.getOriginalColorCount(scan);
+    const outColors = pred.params.tableSize;
+    const colorDelta = Math.max(0, origColors - outColors);
+    const colorUnchanged = colorDelta === 0;
+    const colorKeepPct = colorUnchanged
+      ? 100
+      : Math.max(1, Math.min(100, Math.round((outColors / origColors) * 100)));
+    const colorDropPct = Math.max(0, 100 - colorKeepPct);
+    bars.push({
+      id: 'colors',
+      label: 'Colors',
+      valueText: `${outColors} / ${origColors}`,
+      keepPct: colorKeepPct,
+      deltaText: colorUnchanged ? 'Unchanged' : `−${colorDropPct}% (−${colorDelta})`,
+      tone: colorUnchanged ? 'unchanged' : 'tradeoff',
+    });
+
+    return bars;
+  }
+
+  private renderEstimateBarsHtml(bars: readonly EstimateMetricBar[]): string {
+    const itemsHtml = bars
+      .map(
+        (bar) => `
+          <div class="est-row est-tone-${bar.tone}" data-est-row="${bar.id}">
+            <div class="est-row-head">
+              <span class="est-label">${escapeHtml(bar.label)}</span>
+              <span class="est-value" data-est-value="${bar.id}">${escapeHtml(bar.valueText)}</span>
+            </div>
+            <div class="est-bar-track" role="meter" aria-label="${escapeHtml(bar.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bar.keepPct}" data-est-track="${bar.id}">
+              <div class="est-bar-fills">
+                <div class="est-bar-keep" data-est-keep="${bar.id}" style="width: ${bar.keepPct}%"></div>
+              </div>
+              <div class="est-bar-overlay">
+                <span class="est-bar-pct" data-est-pct="${bar.id}">${bar.keepPct}%</span>
+                <span class="est-bar-delta" data-est-delta="${bar.id}">${escapeHtml(bar.deltaText)}</span>
+              </div>
+            </div>
+          </div>
+        `,
+      )
+      .join('');
+
+    return `
+      <div class="estimate-panel">
+        <div class="estimate-panel-title">Estimated Output</div>
+        <div class="estimate-bars">${itemsHtml}</div>
+      </div>
+    `;
+  }
+
   private updateLivePredictionDom(): void {
     if (!this.engine || !this.scan) {
       return;
     }
-    const pred = this.engine.predictForTarget(this.targetBytes, this.priority);
-    const specsEl = this.root.querySelector<HTMLElement>('[data-prediction-specs]');
-    if (specsEl && pred) {
-      const reductionPct = Math.max(
-        0,
-        Math.round((1 - this.targetBytes / Math.max(1, this.scan.fileBytes)) * 100),
-      );
-      specsEl.textContent = `${pred.outWidth}×${pred.outHeight} · ${pred.outFps} fps · ${pred.params.tableSize} colors · −${reductionPct}%`;
+    const bars = this.buildEstimateBars(this.scan);
+    for (const bar of bars) {
+      const rowEl = this.root.querySelector<HTMLElement>(`[data-est-row="${bar.id}"]`);
+      if (rowEl) {
+        rowEl.className = `est-row est-tone-${bar.tone}`;
+      }
+      const valEl = this.root.querySelector<HTMLElement>(`[data-est-value="${bar.id}"]`);
+      if (valEl) {
+        valEl.textContent = bar.valueText;
+      }
+      const trackEl = this.root.querySelector<HTMLElement>(`[data-est-track="${bar.id}"]`);
+      if (trackEl) {
+        trackEl.setAttribute('aria-valuenow', String(bar.keepPct));
+      }
+      const keepEl = this.root.querySelector<HTMLElement>(`[data-est-keep="${bar.id}"]`);
+      if (keepEl) {
+        keepEl.style.width = `${bar.keepPct}%`;
+      }
+      const pctEl = this.root.querySelector<HTMLElement>(`[data-est-pct="${bar.id}"]`);
+      if (pctEl) {
+        pctEl.textContent = `${bar.keepPct}%`;
+      }
+      const deltaEl = this.root.querySelector<HTMLElement>(`[data-est-delta="${bar.id}"]`);
+      if (deltaEl) {
+        deltaEl.textContent = bar.deltaText;
+      }
     }
   }
 
@@ -329,12 +431,6 @@ export class GifCompressorApp {
           <button type="button" class="btn btn-primary" data-pick-btn ${disabled ? 'disabled' : ''}>
             Choose GIF
           </button>
-          <button type="button" class="btn" data-sample-demo ${disabled ? 'disabled' : ''}>
-            Test GIF (640p · 60f)
-          </button>
-          <button type="button" class="btn" data-sample-heavy ${disabled ? 'disabled' : ''}>
-            Stress Test (800p · 180f)
-          </button>
         </div>
         ${progressHtml}
       </section>
@@ -347,7 +443,6 @@ export class GifCompressorApp {
       return '';
     }
 
-    const pred = this.engine?.predictForTarget(this.targetBytes, this.priority) ?? null;
     const minBytes = this.clampTargetBytes(0);
     const maxBytes = Math.max(minBytes + 1024, Math.round(scan.fileBytes * 0.98));
     const useMbUnit = scan.fileBytes >= 2 * 1024 * 1024;
@@ -355,25 +450,7 @@ export class GifCompressorApp {
       ? (this.targetBytes / (1024 * 1024)).toFixed(2)
       : Math.round(this.targetBytes / 1024).toString();
     const unitLabel = useMbUnit ? 'MB' : 'KB';
-    const reductionPct = Math.max(
-      0,
-      Math.round((1 - this.targetBytes / Math.max(1, scan.fileBytes)) * 100),
-    );
-
-    const presetsHtml = TARGET_PRESETS.map((p, idx) => {
-      const val = p.getBytes(scan.fileBytes);
-      const outOfRange = val >= scan.fileBytes * 0.98 || val < minBytes * 0.8;
-      const isActive = Math.abs(val - this.targetBytes) / Math.max(1, this.targetBytes) < 0.03;
-      return `<button type="button" class="chip ${isActive ? 'active' : ''}" data-preset-idx="${idx}" ${outOfRange || this.busyMessage ? 'disabled' : ''}>${escapeHtml(p.label)}</button>`;
-    }).join('');
-
-    const predictionSpecs = pred
-      ? `${pred.outWidth}×${pred.outHeight} · ${pred.outFps} fps · ${pred.params.tableSize} colors · −${reductionPct}%`
-      : 'Estimating…';
-
-    const probeSpeedNote = this.probe
-      ? `Analyzed in ${formatMs(this.probe.scanMs + this.probe.decodeMs + this.probe.paletteMs + this.probe.probeMs)}`
-      : '';
+    const estimateBarsHtml = this.renderEstimateBarsHtml(this.buildEstimateBars(scan));
 
     const progressHtml = this.busyMessage
       ? `
@@ -393,7 +470,7 @@ export class GifCompressorApp {
             <span class="file-name">${escapeHtml(this.fileName)}</span>
             <span class="file-meta">${formatBytes(scan.fileBytes)} · ${scan.width}×${scan.height} · ${scan.frameCount} frames · ${scan.avgFps} fps · ${(scan.totalDurationMs / 1000).toFixed(1)}s</span>
           </div>
-          <button type="button" class="btn btn-ghost" data-change-file ${this.busyMessage ? 'disabled' : ''}>
+          <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
             Open another GIF
           </button>
         </div>
@@ -428,12 +505,7 @@ export class GifCompressorApp {
               ${this.busyMessage ? 'disabled' : ''}
             />
 
-            <div class="preset-row">${presetsHtml}</div>
-
-            <div class="prediction-line">
-              <span>Estimated output: <strong class="prediction-specs" data-prediction-specs>${escapeHtml(predictionSpecs)}</strong></span>
-              <span style="font-family: var(--mono); font-size: 12px;">${escapeHtml(probeSpeedNote)}</span>
-            </div>
+            ${estimateBarsHtml}
           </div>
 
           <div class="bottom-controls">
@@ -457,20 +529,11 @@ export class GifCompressorApp {
   }
 
   private renderResultCard(res: CompressionResult): string {
-    const savedPct = Math.round((1 - res.outputBytes / Math.max(1, res.inputBytes)) * 100);
-    const hitBadge = res.hitTarget
-      ? `<span class="badge badge-success">≤ ${formatBytes(res.targetBytes)} target met</span>`
-      : `<span class="badge badge-warn">Floor reached (${formatBytes(res.outputBytes)})</span>`;
-
-    const t = res.timings;
     return `
       <section class="card">
         <div class="result-headline">
           <div class="result-stats">
             <span class="size-jump">${formatBytes(res.inputBytes)} → ${formatBytes(res.outputBytes)}</span>
-            <span class="badge badge-success">${savedPct >= 0 ? `−${savedPct}%` : `+${Math.abs(savedPct)}%`}</span>
-            ${hitBadge}
-            <span class="badge badge-speed">${formatMs(t.totalMs)}</span>
           </div>
           <button type="button" class="btn btn-success" data-download-btn>
             Download GIF
@@ -498,20 +561,6 @@ export class GifCompressorApp {
             </div>
           </div>
         </div>
-
-        <details class="timing-details">
-          <summary>Performance breakdown (${formatMs(t.totalMs)} compress · ${escapeHtml(this.engine?.gpuSummary.label ?? 'WebGPU')})</summary>
-          <div class="timing-grid">
-            <div class="timing-cell"><div class="k">Scan</div><div class="v">${formatMs(t.scanMs)}</div></div>
-            <div class="timing-cell"><div class="k">Parallel Decode</div><div class="v">${formatMs(t.decodeMs)}</div></div>
-            <div class="timing-cell"><div class="k">Curve Probe</div><div class="v">${formatMs(t.probeMs)}</div></div>
-            <div class="timing-cell"><div class="k">WebGPU Pass</div><div class="v">${formatMs(t.gpuMs)}</div></div>
-            <div class="timing-cell"><div class="k">WASM LZW Encode</div><div class="v">${formatMs(t.encodeMs)}</div></div>
-            <div class="timing-cell"><div class="k">Overshoot Fix (${res.overshootFixes})</div><div class="v">${formatMs(t.overshootFixMs)}</div></div>
-            <div class="timing-cell"><div class="k">Mux</div><div class="v">${formatMs(t.muxMs)}</div></div>
-            <div class="timing-cell"><div class="k">Output Palette</div><div class="v">${res.colors} colors</div></div>
-          </div>
-        </details>
       </section>
     `;
   }
@@ -561,18 +610,6 @@ export class GifCompressorApp {
       });
     }
 
-    const demoBtn = this.root.querySelector<HTMLButtonElement>('[data-sample-demo]');
-    demoBtn?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void this.handleGenerateSample('demo');
-    });
-
-    const heavyBtn = this.root.querySelector<HTMLButtonElement>('[data-sample-heavy]');
-    heavyBtn?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void this.handleGenerateSample('heavy');
-    });
-
     const changeFileBtn = this.root.querySelector<HTMLButtonElement>('[data-change-file]');
     changeFileBtn?.addEventListener('click', () => {
       this.resetFile();
@@ -604,18 +641,6 @@ export class GifCompressorApp {
         this.render();
       }
     });
-
-    const presetButtons = this.root.querySelectorAll<HTMLButtonElement>('[data-preset-idx]');
-    for (const btn of presetButtons) {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset['presetIdx']);
-        const preset = TARGET_PRESETS[idx];
-        if (preset && this.scan) {
-          this.targetBytes = this.clampTargetBytes(preset.getBytes(this.scan.fileBytes));
-          this.render();
-        }
-      });
-    }
 
     const priorityButtons = this.root.querySelectorAll<HTMLButtonElement>('[data-priority]');
     for (const btn of priorityButtons) {

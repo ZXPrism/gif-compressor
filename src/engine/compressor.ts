@@ -225,14 +225,6 @@ export class GifCompressorEngine {
     return this.scanInfo;
   }
 
-  public getMainCodec(): WasmCodec {
-    return this.mainCodec;
-  }
-
-  public getWorkerPool(): CodecWorkerPool {
-    return this.workers;
-  }
-
   /**
    * Load a GIF file, decode in parallel across workers, capture burst snapshots on WebGPU,
    * and map the full compression curve across `PROBE_U_VALUES` in parallel.

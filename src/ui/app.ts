@@ -509,11 +509,18 @@ export class GifCompressorApp {
           </div>
 
           <div class="bottom-controls">
-            <div class="segmented" role="group" aria-label="Quality preference">
-              <button type="button" class="seg-btn ${this.priority === 'auto' ? 'active' : ''}" data-priority="auto" ${this.busyMessage ? 'disabled' : ''}>Balanced</button>
-              <button type="button" class="seg-btn ${this.priority === 'sharp' ? 'active' : ''}" data-priority="sharp" ${this.busyMessage ? 'disabled' : ''}>Keep Sharpness</button>
-              <button type="button" class="seg-btn ${this.priority === 'smooth' ? 'active' : ''}" data-priority="smooth" ${this.busyMessage ? 'disabled' : ''}>Keep Motion</button>
-            </div>
+            <label class="preset-control">
+              <span class="preset-label">Preset</span>
+              <select
+                class="preset-select"
+                data-priority-select
+                ${this.busyMessage ? 'disabled' : ''}
+              >
+                <option value="auto" ${this.priority === 'auto' ? 'selected' : ''}>Balanced</option>
+                <option value="sharp" ${this.priority === 'sharp' ? 'selected' : ''}>Keep Sharpness</option>
+                <option value="smooth" ${this.priority === 'smooth' ? 'selected' : ''}>Keep Motion</option>
+              </select>
+            </label>
 
             <button type="button" class="btn btn-primary" data-compress-btn ${this.busyMessage ? 'disabled' : ''}>
               Compress to ≤ ${formatBytes(this.targetBytes)}
@@ -642,15 +649,13 @@ export class GifCompressorApp {
       }
     });
 
-    const priorityButtons = this.root.querySelectorAll<HTMLButtonElement>('[data-priority]');
-    for (const btn of priorityButtons) {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset['priority'];
-        if (next === 'auto' || next === 'sharp' || next === 'smooth') {
-          void this.handlePriorityChange(next);
-        }
-      });
-    }
+    const prioritySelect = this.root.querySelector<HTMLSelectElement>('[data-priority-select]');
+    prioritySelect?.addEventListener('change', () => {
+      const next = prioritySelect.value;
+      if (next === 'auto' || next === 'sharp' || next === 'smooth') {
+        void this.handlePriorityChange(next);
+      }
+    });
 
     compressBtn?.addEventListener('click', () => {
       void this.runCompression();

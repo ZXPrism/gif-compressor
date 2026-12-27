@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Portable Speed + Objective Quality Benchmark Suite.
 
-Runs the built `dist/` web app in headless Chromium via Playwright (WebGPU + WASM workers)
-against deterministic NumPy+Pillow GIF fixtures, grades every output using independent
-Pillow + NumPy windowed SSIM, PSNR, and Björn Ottosson Oklab ΔE, and optionally compares
-against FFmpeg when `ffmpeg` is available on PATH.
+Benchmarks `GifCompressorEngine` directly (decoupled from the frontend UI) inside headless
+Chromium via Playwright (WebGPU + WASM workers) against deterministic NumPy+Pillow GIF fixtures,
+grades every output using independent FFmpeg SSIM/PSNR + Pillow/NumPy Oklab ΔE, and compares
+against FFmpeg's own GIF encoder.
 
 Zero hardcoded OS paths and zero assumed global tools.
 """
@@ -14,15 +14,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from playwright.sync_api import sync_playwright
 
@@ -30,17 +34,7 @@ from generate_fixtures import FIXTURES_DIR, ensure_fixtures
 from metrics import evaluate_quality, get_ffmpeg_exe, probe_gif
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DIST_DIR = ROOT_DIR / "dist"
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-
-MIME_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".wasm": "application/wasm",
-    ".gif": "image/gif",
-    ".map": "application/json",
-}
 
 
 @dataclass(frozen=True)
@@ -62,153 +56,63 @@ DEFAULT_CASES: list[BenchCase] = [
 ]
 
 
-def build_harness_html(case_specs: list[dict[str, Any]]) -> bytes:
-    specs_json = json.dumps(case_specs)
-    html = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>GIF Squeeze Benchmark Harness</title></head>
-<body>
-<iframe id="appFrame" src="/" style="width:1024px;height:800px"></iframe>
-<script type="module">
-const CASES = {specs_json};
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const frame = document.getElementById('appFrame');
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
-async function postJson(url, payload) {{
-  await fetch(url, {{
-    method: 'POST',
-    headers: {{ 'content-type': 'application/json' }},
-    body: JSON.stringify(payload),
-  }});
-}}
 
-frame.addEventListener('load', async () => {{
-  const win = frame.contentWindow;
-  const doc = frame.contentDocument;
-  const errors = [];
-  win.addEventListener('error', (e) => errors.push('error: ' + e.message));
-  win.addEventListener('unhandledrejection', (e) => errors.push('rejection: ' + String(e.reason)));
+def _wait_for_http(
+    url: str,
+    proc: subprocess.Popen[bytes] | None = None,
+    timeout_sec: float = 15.0,
+) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"Vite exited unexpectedly (code {proc.returncode}):\n{stderr}")
+        try:
+            with urllib.request.urlopen(url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for Vite server at {url}")
 
-  try {{
-    let init = null;
-    for (let i = 0; i < 200; i++) {{
-      // Click through startup compatibility check gate once all checks pass
-      const continueBtn = doc.querySelector('[data-compat-continue]');
-      if (continueBtn) {{
-        continueBtn.click();
-        await sleep(50);
-      }}
-      const failedCompat = doc.querySelector('.compat-card.is-failed');
-      if (failedCompat) {{
-        const unmet = Array.from(doc.querySelectorAll('.compat-item-failed')).map((el) =>
-          el.textContent?.replace(/\\s+/g, ' ').trim(),
-        );
-        init = {{ ready: false, pill: 'Compatibility failed', gpu: '', err: unmet.join(' | ') }};
-        break;
-      }}
-      const dot = doc.querySelector('.dot');
-      if (dot?.classList.contains('ready') || dot?.classList.contains('error')) {{
-        init = {{
-          ready: dot.classList.contains('ready'),
-          pill: doc.querySelector('.runtime-pill')?.textContent?.trim(),
-          gpu: doc.querySelector('.runtime-pill')?.getAttribute('title'),
-          err: doc.querySelector('.banner-error')?.textContent?.trim() ?? null,
-        }};
-        break;
-      }}
-      await sleep(100);
-    }}
-    if (!init?.ready) {{
-      await postJson('/__done', {{ ok: false, stage: 'init', init, errors }});
-      return;
-    }}
 
-    const results = [];
-    for (const c of CASES) {{
-      const resp = await fetch('/__fixture/' + encodeURIComponent(c.fixture));
-      const rawBuf = await resp.arrayBuffer();
-      const file = new File([rawBuf], c.fixture, {{ type: 'image/gif' }});
-      const dt = new DataTransfer();
-      dt.items.add(file);
+def _ensure_wasm_built() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("`node` not found on PATH; required to serve engine modules via Vite.")
+    subprocess.run(
+        [node_bin, str(ROOT_DIR / "scripts" / "build-wasm.mjs"), "--if-missing"],
+        cwd=ROOT_DIR,
+        check=True,
+    )
 
-      const input = doc.querySelector('[data-file-input]');
-      input.files = dt.files;
-      input.dispatchEvent(new Event('change', {{ bubbles: true }}));
 
-      let loadOk = false;
-      for (let i = 0; i < 600; i++) {{
-        const err = doc.querySelector('.banner-error')?.textContent?.trim();
-        if (err) throw new Error('Load error on ' + c.case_id + ': ' + err);
-        const btn = doc.querySelector('[data-compress-btn]');
-        if (btn && !btn.disabled) {{ loadOk = true; break; }}
-        await sleep(50);
-      }}
-      if (!loadOk) throw new Error('Timeout loading ' + c.case_id);
-
-      const pBtn = doc.querySelector('[data-priority="' + (c.priority || 'auto') + '"]');
-      if (pBtn && !pBtn.classList.contains('active')) {{
-        pBtn.click();
-        await sleep(250);
-      }}
-
-      const slider = doc.querySelector('[data-size-slider]');
-      slider.value = String(c.target_bytes);
-      slider.dispatchEvent(new Event('input', {{ bubbles: true }}));
-      await sleep(30);
-
-      const t0 = performance.now();
-      doc.querySelector('[data-compress-btn]').click();
-
-      let dlBtn = null;
-      for (let i = 0; i < 1200; i++) {{
-        const err = doc.querySelector('.banner-error')?.textContent?.trim();
-        if (err) throw new Error('Compress error on ' + c.case_id + ': ' + err);
-        const dl = doc.querySelector('[data-download-btn]');
-        if (dl) {{ dlBtn = dl; break; }}
-        await sleep(30);
-      }}
-      if (!dlBtn) throw new Error('Timeout compressing ' + c.case_id);
-      const wallMs = performance.now() - t0;
-
-      const compImg = doc.querySelector('.preview-stage img[alt="Compressed GIF"]');
-      const compResp = await fetch(compImg.src);
-      const compBytes = await compResp.arrayBuffer();
-
-      await fetch('/__upload/' + encodeURIComponent(c.case_id), {{
-        method: 'POST',
-        headers: {{ 'content-type': 'image/gif' }},
-        body: compBytes,
-      }});
-
-      const timingCells = Object.fromEntries(
-        Array.from(doc.querySelectorAll('.timing-cell')).map((cell) => [
-          cell.querySelector('.k')?.textContent?.trim() ?? '',
-          cell.querySelector('.v')?.textContent?.trim() ?? '',
-        ])
-      );
-
-      results.push({{
-        case_id: c.case_id,
-        fixture: c.fixture,
-        priority: c.priority,
-        input_bytes: rawBuf.byteLength,
-        target_bytes: c.target_bytes,
-        output_bytes: compBytes.byteLength,
-        wall_ms: Math.round(wallMs),
-        timings: timingCells,
-      }});
-
-      doc.querySelector('[data-change-file]').click();
-      await sleep(120);
-    }}
-
-    await postJson('/__done', {{ ok: errors.length === 0, init, results, errors }});
-  }} catch (err) {{
-    await postJson('/__done', {{ ok: false, stage: 'run', error: String(err), errors }});
-  }}
-}});
-</script>
-</body></html>"""
-    return html.encode("utf-8")
+def _start_vite_server(port: int) -> subprocess.Popen[bytes]:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("`node` not found on PATH; required to start Vite for engine modules.")
+    vite_bin = ROOT_DIR / "node_modules" / "vite" / "bin" / "vite.js"
+    if not vite_bin.exists():
+        raise RuntimeError(f"Vite entrypoint not found at {vite_bin}. Run `pnpm install` first.")
+    return subprocess.Popen(
+        [
+            node_bin,
+            str(vite_bin),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--strictPort",
+        ],
+        cwd=ROOT_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
 
 
 def run_ffmpeg_reference(
@@ -217,7 +121,7 @@ def run_ffmpeg_reference(
     out_path: Path,
     target_bytes: int,
 ) -> tuple[int, float]:
-    """Optional FFmpeg reference baseline (invoked only if `ffmpeg` exists on PATH)."""
+    """FFmpeg reference baseline (`palettegen` + `paletteuse`)."""
     orig_info = probe_gif(orig_path)
     ratio = target_bytes / max(1, orig_info.file_bytes)
 
@@ -288,88 +192,93 @@ def is_software_gpu_label(label: str) -> bool:
     )
 
 
-def run_browser_cases(
+def run_engine_cases(
     case_specs: list[dict[str, Any]],
     browser_executable: str | None = None,
 ) -> dict[str, Any]:
-    if not (DIST_DIR / "index.html").exists():
-        raise RuntimeError("dist/ not found. Run `pnpm build` before running benchmarks.")
-
-    harness_bytes = build_harness_html(case_specs)
+    _ensure_wasm_built()
     done_event = threading.Event()
     done_payload: dict[str, Any] = {}
+    cases_json = json.dumps(case_specs).encode("utf-8")
 
-    class BenchHandler(BaseHTTPRequestHandler):
+    class ApiHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
+        def _cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "content-type")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
         def do_GET(self) -> None:
             path = self.path.split("?")[0]
-            if path == "/__bench.html":
+            if path == "/cases":
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(cases_json)))
                 self.end_headers()
-                self.wfile.write(harness_bytes)
+                self.wfile.write(cases_json)
                 return
-            if path.startswith("/__fixture/"):
-                fname = path.removeprefix("/__fixture/")
+            if path.startswith("/fixture/"):
+                fname = path.removeprefix("/fixture/")
                 fpath = FIXTURES_DIR / fname
                 if fpath.exists():
                     data = fpath.read_bytes()
                     self.send_response(200)
+                    self._cors()
                     self.send_header("Content-Type", "image/gif")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
                     return
-                self.send_response(404)
-                self.end_headers()
-                return
-
-            rel = "index.html" if path == "/" else path.lstrip("/")
-            full = DIST_DIR / rel
-            if full.exists() and full.is_file():
-                data = full.read_bytes()
-                self.send_response(200)
-                self.send_header(
-                    "Content-Type", MIME_TYPES.get(full.suffix, "application/octet-stream")
-                )
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                return
             self.send_response(404)
+            self._cors()
             self.end_headers()
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
-            if self.path.startswith("/__upload/"):
-                case_id = self.path.removeprefix("/__upload/")
+            if self.path.startswith("/upload/"):
+                case_id = self.path.removeprefix("/upload/")
                 (RESULTS_DIR / f"{case_id}.ours.gif").write_bytes(body)
                 self.send_response(200)
+                self._cors()
                 self.end_headers()
                 self.wfile.write(b"ok")
                 return
-            if self.path == "/__done":
+            if self.path == "/done":
                 done_payload.update(json.loads(body.decode("utf-8")))
                 self.send_response(200)
+                self._cors()
                 self.end_headers()
                 self.wfile.write(b"ok")
                 done_event.set()
                 return
             self.send_response(404)
+            self._cors()
             self.end_headers()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BenchHandler)
-    port = server.server_address[1]
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
+    api_server = ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler)
+    api_port = api_server.server_address[1]
+    api_thread = threading.Thread(target=api_server.serve_forever, daemon=True)
+    api_thread.start()
 
-    url = f"http://127.0.0.1:{port}/__bench.html"
+    vite_port = _pick_free_port()
+    vite_proc = _start_vite_server(vite_port)
+    bench_url = (
+        f"http://127.0.0.1:{vite_port}/benchmarks/bench.html"
+        f"?api={quote(f'http://127.0.0.1:{api_port}', safe='')}"
+    )
+
     try:
+        _wait_for_http(f"http://127.0.0.1:{vite_port}/benchmarks/bench.html", proc=vite_proc)
         if browser_executable:
-            # Optional user-supplied browser executable (via --browser-path or CHROME_BIN env var)
             with tempfile.TemporaryDirectory(prefix="gif-bench-profile-") as tmp_dir:
                 proc = subprocess.Popen(
                     [
@@ -380,7 +289,7 @@ def run_browser_cases(
                         "--no-first-run",
                         "--no-default-browser-check",
                         f"--user-data-dir={tmp_dir}",
-                        url,
+                        bench_url,
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -395,7 +304,6 @@ def run_browser_cases(
                     except subprocess.TimeoutExpired:
                         proc.kill()
         else:
-            # Default portable path: full Playwright Chromium (--headless=new) for real hardware GPU
             launch_args = ["--enable-unsafe-webgpu", "--ignore-gpu-blocklist"]
             if sys.platform.startswith("linux"):
                 launch_args.append("--enable-features=Vulkan")
@@ -408,14 +316,19 @@ def run_browser_cases(
                 )
                 try:
                     page = browser.new_page()
-                    page.goto(url, wait_until="domcontentloaded")
+                    page.goto(bench_url, wait_until="domcontentloaded")
                     if not done_event.wait(timeout=180):
                         raise RuntimeError("Timed out waiting for Playwright Chromium benchmark")
                 finally:
                     browser.close()
     finally:
-        server.shutdown()
-        server.server_close()
+        vite_proc.terminate()
+        try:
+            vite_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            vite_proc.kill()
+        api_server.shutdown()
+        api_server.server_close()
 
     return done_payload
 
@@ -470,10 +383,13 @@ def main() -> None:
             }
         )
 
-    print(f"\n[bench] Running {len(case_specs)} cases in headless Chromium WebGPU...", flush=True)
-    browser_out = run_browser_cases(case_specs, browser_executable=args.browser_path)
+    print(
+        f"\n[bench] Running {len(case_specs)} engine cases directly in headless Chromium WebGPU...",
+        flush=True,
+    )
+    browser_out = run_engine_cases(case_specs, browser_executable=args.browser_path)
     if not browser_out.get("ok"):
-        raise RuntimeError(f"Browser benchmark failed:\n{json.dumps(browser_out, indent=2)}")
+        raise RuntimeError(f"Engine benchmark failed:\n{json.dumps(browser_out, indent=2)}")
 
     init_info = browser_out["init"]
     gpu_label = str(init_info.get("gpu") or "")

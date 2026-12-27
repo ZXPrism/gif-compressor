@@ -61,35 +61,6 @@ body {
   letter-spacing: -0.02em;
 }
 
-.runtime-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 11px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--text-muted);
-  font-family: var(--mono);
-}
-
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-dim);
-}
-
-.dot.ready {
-  background: var(--success);
-  box-shadow: 0 0 8px rgba(45, 212, 160, 0.7);
-}
-
-.dot.error {
-  background: var(--danger);
-}
-
 .banner-error {
   padding: 14px 16px;
   border-radius: var(--radius-sm);

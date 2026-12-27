@@ -12,9 +12,10 @@ uv run playwright install chromium
 ## Run
 
 ```bash
-pnpm build
 pnpm bench
 ```
+
+The benchmark runs `GifCompressorEngine` directly via [`benchmarks/bench.html`](./bench.html) (decoupled from the frontend UI) and automatically compiles `public/codec.wasm` if missing.
 
 Optional flags:
 

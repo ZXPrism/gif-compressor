@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>GIF Squeeze Engine Benchmark Runner</title>
+  </head>
+  <body>
+    <script type="module">
+      import { GifCompressorEngine } from '/src/engine/compressor.ts';
+
+      const params = new URLSearchParams(window.location.search);
+      const apiBase = params.get('api');
+
+      async function postJson(path, payload) {
+        await fetch(apiBase + path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
+
+      async function run() {
+        const errors = [];
+        window.addEventListener('error', (e) => errors.push('error: ' + e.message));
+        window.addEventListener('unhandledrejection', (e) =>
+          errors.push('rejection: ' + String(e.reason)),
+        );
+
+        try {
+          const casesResp = await fetch(apiBase + '/cases');
+          const cases = await casesResp.json();
+
+          const engine = await GifCompressorEngine.create('/codec.wasm');
+          const init = {
+            ready: true,
+            pill: `WebGPU · ${engine.workerCount} WASM workers`,
+            gpu: engine.gpuSummary.label,
+            err: null,
+          };
+
+          const results = [];
+          for (const c of cases) {
+            const fixtureResp = await fetch(apiBase + '/fixture/' + encodeURIComponent(c.fixture));
+            const rawBuf = await fixtureResp.arrayBuffer();
+            const rawBytes = new Uint8Array(rawBuf);
+
+            await engine.loadAndProbe(rawBytes, c.priority);
+            const res = await engine.compressToTarget(c.target_bytes, c.priority);
+
+            await fetch(apiBase + '/upload/' + encodeURIComponent(c.case_id), {
+              method: 'POST',
+              headers: { 'content-type': 'application/octet-stream' },
+              body: res.bytes,
+            });
+
+            const t = res.timings;
+            results.push({
+              case_id: c.case_id,
+              fixture: c.fixture,
+              priority: c.priority,
+              input_bytes: res.inputBytes,
+              target_bytes: res.targetBytes,
+              output_bytes: res.outputBytes,
+              wall_ms: Math.round(t.totalMs),
+              timings: {
+                Scan: `${Math.round(t.scanMs)} ms`,
+                'Parallel Decode': `${Math.round(t.decodeMs)} ms`,
+                'Curve Probe': `${Math.round(t.probeMs)} ms`,
+                'WebGPU Pass': `${Math.round(t.gpuMs)} ms`,
+                'WASM LZW Encode': `${Math.round(t.encodeMs)} ms`,
+                [`Overshoot Fix (${res.overshootFixes})`]: `${Math.round(t.overshootFixMs)} ms`,
+                Mux: `${Math.round(t.muxMs)} ms`,
+                'Output Palette': `${res.colors} colors`,
+              },
+            });
+          }
+
+          engine.dispose();
+          await postJson('/done', { ok: errors.length === 0, init, results, errors });
+        } catch (err) {
+          await postJson('/done', {
+            ok: false,
+            stage: 'engine',
+            error: err instanceof Error ? err.message : String(err),
+            errors,
+          });
+        }
+      }
+
+      void run();
+    </script>
+  </body>
+</html>

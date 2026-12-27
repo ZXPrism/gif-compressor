@@ -286,13 +286,6 @@ export class GifCompressorApp {
       return;
     }
 
-    const runtimeDot = this.engine ? 'ready' : this.engineError ? 'error' : '';
-    const runtimeText = this.engine
-      ? `WebGPU · ${this.engine.workerCount} WASM workers`
-      : this.engineError
-        ? 'Runtime unavailable'
-        : 'Warming WebGPU + WASM…';
-
     const errorHtml = this.engineError
       ? `<div class="banner-error">${escapeHtml(this.engineError)}</div>`
       : '';
@@ -304,10 +297,6 @@ export class GifCompressorApp {
         <header class="topbar">
           <div class="brand">
             <h1>GIF Squeeze</h1>
-          </div>
-          <div class="runtime-pill" title="${escapeHtml(this.engine?.gpuSummary.label ?? '')}">
-            <span class="dot ${runtimeDot}"></span>
-            <span>${escapeHtml(runtimeText)}</span>
           </div>
         </header>
         ${errorHtml}

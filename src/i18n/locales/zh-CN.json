@@ -40,7 +40,6 @@
   "workspace.metric.resolution": "分辨率",
   "workspace.metric.fps": "帧率",
   "workspace.metric.colors": "颜色种类",
-  "workspace.unchanged": "不变",
   "workspace.preset": "模式",
   "workspace.preset.auto": "均衡",
   "workspace.preset.sharp": "清晰优先",

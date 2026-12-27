@@ -40,7 +40,6 @@
   "workspace.metric.resolution": "Resolution",
   "workspace.metric.fps": "Frame Rate",
   "workspace.metric.colors": "Colors",
-  "workspace.unchanged": "Unchanged",
   "workspace.preset": "Preset",
   "workspace.preset.auto": "Balanced",
   "workspace.preset.sharp": "Keep Sharpness",

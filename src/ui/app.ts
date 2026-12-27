@@ -22,7 +22,6 @@ interface EstimateMetricBar {
   readonly label: string;
   readonly valueText: string;
   readonly keepPct: number;
-  readonly deltaText: string;
   readonly tone: 'saving' | 'tradeoff' | 'unchanged';
 }
 
@@ -314,13 +313,11 @@ export class GifCompressorApp {
 
   private buildEstimateBars(scan: GifScanInfo): readonly EstimateMetricBar[] {
     const pred = this.engine?.predictForTarget(this.targetBytes, this.priority) ?? null;
-    const unchangedText = this.t('workspace.unchanged');
 
     const sizeKeepPct = Math.max(
       0,
       Math.min(100, Math.round((this.targetBytes / Math.max(1, scan.fileBytes)) * 100)),
     );
-    const sizeDeltaBytes = Math.max(0, scan.fileBytes - this.targetBytes);
     const sizeDropPct = Math.max(0, 100 - sizeKeepPct);
 
     const bars: EstimateMetricBar[] = [
@@ -329,8 +326,6 @@ export class GifCompressorApp {
         label: this.t('workspace.metric.size'),
         valueText: `${formatBytes(scan.fileBytes)} → ${formatBytes(this.targetBytes)}`,
         keepPct: sizeKeepPct,
-        deltaText:
-          sizeDropPct > 0 ? `−${sizeDropPct}% (−${formatBytes(sizeDeltaBytes)})` : unchangedText,
         tone: sizeDropPct > 0 ? 'saving' : 'unchanged',
       },
     ];
@@ -343,13 +338,11 @@ export class GifCompressorApp {
     const resKeepPct = resUnchanged
       ? 100
       : Math.max(1, Math.min(100, Math.round((pred.outWidth / Math.max(1, scan.width)) * 100)));
-    const resDropPct = Math.max(0, 100 - resKeepPct);
     bars.push({
       id: 'resolution',
       label: this.t('workspace.metric.resolution'),
       valueText: `${scan.width}×${scan.height} → ${pred.outWidth}×${pred.outHeight}`,
       keepPct: resKeepPct,
-      deltaText: resUnchanged ? unchangedText : `−${resDropPct}%`,
       tone: resUnchanged ? 'unchanged' : 'tradeoff',
     });
 
@@ -359,30 +352,25 @@ export class GifCompressorApp {
     const fpsKeepPct = fpsUnchanged
       ? 100
       : Math.max(1, Math.min(100, Math.round((pred.outFps / origFps) * 100)));
-    const fpsDropPct = Math.max(0, 100 - fpsKeepPct);
     bars.push({
       id: 'fps',
       label: this.t('workspace.metric.fps'),
       valueText: `${scan.avgFps} → ${pred.outFps} fps`,
       keepPct: fpsKeepPct,
-      deltaText: fpsUnchanged ? unchangedText : `−${fpsDropPct}% (−${fpsDelta.toFixed(1)} fps)`,
       tone: fpsUnchanged ? 'unchanged' : 'tradeoff',
     });
 
     const origColors = this.getOriginalColorCount(scan);
     const outColors = pred.params.tableSize;
-    const colorDelta = Math.max(0, origColors - outColors);
-    const colorUnchanged = colorDelta === 0;
+    const colorUnchanged = origColors <= outColors;
     const colorKeepPct = colorUnchanged
       ? 100
       : Math.max(1, Math.min(100, Math.round((outColors / origColors) * 100)));
-    const colorDropPct = Math.max(0, 100 - colorKeepPct);
     bars.push({
       id: 'colors',
       label: this.t('workspace.metric.colors'),
       valueText: `${origColors} → ${outColors}`,
       keepPct: colorKeepPct,
-      deltaText: colorUnchanged ? unchangedText : `−${colorDropPct}% (−${colorDelta})`,
       tone: colorUnchanged ? 'unchanged' : 'tradeoff',
     });
 
@@ -396,10 +384,7 @@ export class GifCompressorApp {
           <div class="est-row est-tone-${bar.tone}" data-est-row="${bar.id}">
             <div class="est-row-head">
               <span class="est-label">${escapeHtml(bar.label)}</span>
-              <span class="est-row-metrics">
-                <span class="est-value" data-est-value="${bar.id}">${escapeHtml(bar.valueText)}</span>
-                <span class="est-bar-delta" data-est-delta="${bar.id}">${escapeHtml(bar.deltaText)}</span>
-              </span>
+              <span class="est-value" data-est-value="${bar.id}">${escapeHtml(bar.valueText)}</span>
             </div>
             <div class="est-bar-track" role="meter" aria-label="${escapeHtml(bar.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bar.keepPct}" data-est-track="${bar.id}">
               <div class="est-bar-keep" data-est-keep="${bar.id}" style="width: ${bar.keepPct}%"></div>
@@ -440,10 +425,6 @@ export class GifCompressorApp {
       const keepEl = this.root.querySelector<HTMLElement>(`[data-est-keep="${bar.id}"]`);
       if (keepEl) {
         keepEl.style.width = `${bar.keepPct}%`;
-      }
-      const deltaEl = this.root.querySelector<HTMLElement>(`[data-est-delta="${bar.id}"]`);
-      if (deltaEl) {
-        deltaEl.textContent = bar.deltaText;
       }
     }
   }

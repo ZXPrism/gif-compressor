@@ -241,6 +241,11 @@ export class GifCompressorApp {
     return Math.max(2, maxColors || 256);
   }
 
+  private computeSliderPercent(minBytes: number, maxBytes: number): number {
+    const span = Math.max(1, maxBytes - minBytes);
+    return Math.max(0, Math.min(100, ((this.targetBytes - minBytes) / span) * 100));
+  }
+
   private buildEstimateBars(scan: GifScanInfo): readonly EstimateMetricBar[] {
     const pred = this.engine?.predictForTarget(this.targetBytes, this.priority) ?? null;
 
@@ -255,7 +260,7 @@ export class GifCompressorApp {
       {
         id: 'size',
         label: 'Size',
-        valueText: `${formatBytes(this.targetBytes)} / ${formatBytes(scan.fileBytes)}`,
+        valueText: `${formatBytes(scan.fileBytes)} → ${formatBytes(this.targetBytes)}`,
         keepPct: sizeKeepPct,
         deltaText:
           sizeDropPct > 0 ? `−${sizeDropPct}% (−${formatBytes(sizeDeltaBytes)})` : 'Unchanged',
@@ -275,7 +280,7 @@ export class GifCompressorApp {
     bars.push({
       id: 'resolution',
       label: 'Resolution',
-      valueText: `${pred.outWidth}×${pred.outHeight} / ${scan.width}×${scan.height}`,
+      valueText: `${scan.width}×${scan.height} → ${pred.outWidth}×${pred.outHeight}`,
       keepPct: resKeepPct,
       deltaText: resUnchanged ? 'Unchanged' : `−${resDropPct}%`,
       tone: resUnchanged ? 'unchanged' : 'tradeoff',
@@ -291,7 +296,7 @@ export class GifCompressorApp {
     bars.push({
       id: 'fps',
       label: 'Frame Rate',
-      valueText: `${pred.outFps} fps / ${scan.avgFps} fps`,
+      valueText: `${scan.avgFps} → ${pred.outFps} fps`,
       keepPct: fpsKeepPct,
       deltaText: fpsUnchanged ? 'Unchanged' : `−${fpsDropPct}% (−${fpsDelta.toFixed(1)} fps)`,
       tone: fpsUnchanged ? 'unchanged' : 'tradeoff',
@@ -308,7 +313,7 @@ export class GifCompressorApp {
     bars.push({
       id: 'colors',
       label: 'Colors',
-      valueText: `${outColors} / ${origColors}`,
+      valueText: `${origColors} → ${outColors}`,
       keepPct: colorKeepPct,
       deltaText: colorUnchanged ? 'Unchanged' : `−${colorDropPct}% (−${colorDelta})`,
       tone: colorUnchanged ? 'unchanged' : 'tradeoff',
@@ -341,8 +346,8 @@ export class GifCompressorApp {
       .join('');
 
     return `
-      <div class="estimate-panel">
-        <div class="estimate-panel-title">Estimated Output</div>
+      <div class="estimate-well">
+        <div class="estimate-well-title">Estimated Output</div>
         <div class="estimate-bars">${itemsHtml}</div>
       </div>
     `;
@@ -388,21 +393,34 @@ export class GifCompressorApp {
       return;
     }
 
+    const scan = this.scan;
     const errorHtml = this.engineError
       ? `<div class="banner-error">${escapeHtml(this.engineError)}</div>`
       : '';
 
-    const mainBody = this.scan ? this.renderWorkspace() : this.renderDropzone();
+    const shellClass = scan ? 'workbench workbench-loaded' : 'workbench workbench-empty';
+    const bodyHtml = scan ? this.renderWorkbenchBody(scan) : this.renderDropzone();
+
+    const headerActions = scan
+      ? `
+        <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
+          Open another GIF
+        </button>
+      `
+      : '';
 
     this.root.innerHTML = `
-      <main class="shell">
-        <header class="topbar">
-          <div class="brand">
-            <h1>GIF Squeeze</h1>
-          </div>
-        </header>
-        ${errorHtml}
-        ${mainBody}
+      <main class="page-center">
+        <div class="${shellClass}">
+          <header class="window-bar">
+            <div class="window-bar-left">
+              <h1 class="window-brand">GIF Squeeze</h1>
+            </div>
+            ${headerActions}
+          </header>
+          ${errorHtml}
+          ${bodyHtml}
+        </div>
       </main>
     `;
 
@@ -413,7 +431,7 @@ export class GifCompressorApp {
     const disabled = !this.engine || this.busyMessage !== null;
     const progressHtml = this.busyMessage
       ? `
-        <div class="progress-wrap" style="width: 100%; max-width: 420px;">
+        <div class="progress-wrap dropzone-progress">
           <div class="progress-bar">
             <div class="progress-fill" data-progress-fill style="width: ${Math.round(this.progressFraction * 100)}%"></div>
           </div>
@@ -423,26 +441,76 @@ export class GifCompressorApp {
       : '';
 
     return `
-      <section class="dropzone" data-dropzone>
-        <input type="file" accept="image/gif,.gif" class="hidden" data-file-input />
-        <h2>Drop a GIF here</h2>
-        <p>Select or drop a .gif file to set a target size.</p>
-        <div class="dropzone-actions">
+      <section class="drop-stage">
+        <div class="dropzone" data-dropzone>
+          <input type="file" accept="image/gif,.gif" class="hidden" data-file-input />
+          <div class="dropzone-glyph" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 16V4" />
+              <path d="M7 9l5-5 5 5" />
+              <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+            </svg>
+          </div>
+          <h2>Drop a GIF here</h2>
+          <p>Select or drop a .gif file to set a target size.</p>
           <button type="button" class="btn btn-primary" data-pick-btn ${disabled ? 'disabled' : ''}>
             Choose GIF
           </button>
+          ${progressHtml}
         </div>
-        ${progressHtml}
       </section>
     `;
   }
 
-  private renderWorkspace(): string {
-    const scan = this.scan;
-    if (!scan) {
-      return '';
+  private renderPreviewStage(scan: GifScanInfo): string {
+    const res = this.result;
+
+    if (!res || !this.outputUrl) {
+      return `
+        <div class="preview-pane preview-pane-single">
+          <div class="preview-pane-head">
+            <span>Original</span>
+            <span>${formatBytes(scan.fileBytes)} · ${scan.width}×${scan.height} · ${scan.avgFps} fps</span>
+          </div>
+          <div class="preview-canvas">
+            ${this.originalUrl ? `<img class="preview-img" src="${this.originalUrl}" alt="Original GIF" />` : ''}
+          </div>
+        </div>
+      `;
     }
 
+    return `
+      <div class="preview-stack">
+        <div class="preview-pane">
+          <div class="preview-pane-head">
+            <span>Original</span>
+            <span>${formatBytes(res.inputBytes)} · ${scan.width}×${scan.height} · ${scan.avgFps} fps</span>
+          </div>
+          <div class="preview-canvas preview-canvas-compact">
+            ${this.originalUrl ? `<img class="preview-img preview-img-compact" src="${this.originalUrl}" alt="Original GIF" />` : ''}
+          </div>
+        </div>
+
+        <div class="preview-pane">
+          <div class="preview-pane-head">
+            <span>Compressed</span>
+            <span>${formatBytes(res.outputBytes)} · ${res.outWidth}×${res.outHeight} · ${res.outFps} fps</span>
+          </div>
+          <div class="preview-canvas preview-canvas-compact">
+            <img class="preview-img preview-img-compact" src="${this.outputUrl}" alt="Compressed GIF" />
+          </div>
+        </div>
+      </div>
+      <div class="preview-footer">
+        <span class="size-jump">${formatBytes(res.inputBytes)} → <strong>${formatBytes(res.outputBytes)}</strong></span>
+        <button type="button" class="btn btn-success" data-download-btn>
+          Download GIF
+        </button>
+      </div>
+    `;
+  }
+
+  private renderWorkbenchBody(scan: GifScanInfo): string {
     const minBytes = this.clampTargetBytes(0);
     const maxBytes = Math.max(minBytes + 1024, Math.round(scan.fileBytes * 0.98));
     const useMbUnit = scan.fileBytes >= 2 * 1024 * 1024;
@@ -450,6 +518,7 @@ export class GifCompressorApp {
       ? (this.targetBytes / (1024 * 1024)).toFixed(2)
       : Math.round(this.targetBytes / 1024).toString();
     const unitLabel = useMbUnit ? 'MB' : 'KB';
+    const sliderPct = this.computeSliderPercent(minBytes, maxBytes);
     const estimateBarsHtml = this.renderEstimateBarsHtml(this.buildEstimateBars(scan));
 
     const progressHtml = this.busyMessage
@@ -463,22 +532,12 @@ export class GifCompressorApp {
       `
       : '';
 
-    const controlCard = `
-      <section class="card">
-        <div class="file-header">
-          <div class="file-title">
-            <span class="file-name">${escapeHtml(this.fileName)}</span>
-            <span class="file-meta">${formatBytes(scan.fileBytes)} · ${scan.width}×${scan.height} · ${scan.frameCount} frames · ${scan.avgFps} fps · ${(scan.totalDurationMs / 1000).toFixed(1)}s</span>
-          </div>
-          <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
-            Open another GIF
-          </button>
-        </div>
-
-        <div class="control-grid">
-          <div>
+    return `
+      <div class="workbench-columns">
+        <section class="controls-col">
+          <div class="target-block">
             <div class="target-row">
-              <span class="label-strong">Target Maximum Size</span>
+              <span class="field-label">Target Maximum Size</span>
               <label class="size-input-group">
                 <input
                   type="number"
@@ -502,15 +561,20 @@ export class GifCompressorApp {
               max="${maxBytes}"
               step="1024"
               value="${this.targetBytes}"
+              style="--slider-pct: ${sliderPct.toFixed(2)}%"
               ${this.busyMessage ? 'disabled' : ''}
             />
-
-            ${estimateBarsHtml}
+            <div class="slider-range-labels">
+              <span>${formatBytes(minBytes)}</span>
+              <span>${formatBytes(maxBytes)}</span>
+            </div>
           </div>
 
-          <div class="bottom-controls">
+          ${estimateBarsHtml}
+
+          <div class="controls-actions">
             <label class="preset-control">
-              <span class="preset-label">Preset</span>
+              <span class="field-label">Preset</span>
               <select
                 class="preset-select"
                 data-priority-select
@@ -526,49 +590,13 @@ export class GifCompressorApp {
               Compress to ≤ ${formatBytes(this.targetBytes)}
             </button>
           </div>
-        </div>
-        ${progressHtml}
-      </section>
-    `;
+          ${progressHtml}
+        </section>
 
-    const resultCard = this.result ? this.renderResultCard(this.result) : '';
-    return controlCard + resultCard;
-  }
-
-  private renderResultCard(res: CompressionResult): string {
-    return `
-      <section class="card">
-        <div class="result-headline">
-          <div class="result-stats">
-            <span class="size-jump">${formatBytes(res.inputBytes)} → ${formatBytes(res.outputBytes)}</span>
-          </div>
-          <button type="button" class="btn btn-success" data-download-btn>
-            Download GIF
-          </button>
-        </div>
-
-        <div class="preview-grid">
-          <div class="preview-pane">
-            <div class="preview-pane-head">
-              <span>Original</span>
-              <span>${formatBytes(res.inputBytes)} · ${this.scan?.width ?? 0}×${this.scan?.height ?? 0}</span>
-            </div>
-            <div class="preview-stage">
-              ${this.originalUrl ? `<img src="${this.originalUrl}" alt="Original GIF" />` : ''}
-            </div>
-          </div>
-
-          <div class="preview-pane">
-            <div class="preview-pane-head">
-              <span>Compressed</span>
-              <span>${formatBytes(res.outputBytes)} · ${res.outWidth}×${res.outHeight} · ${res.outFps} fps</span>
-            </div>
-            <div class="preview-stage">
-              ${this.outputUrl ? `<img src="${this.outputUrl}" alt="Compressed GIF" />` : ''}
-            </div>
-          </div>
-        </div>
-      </section>
+        <section class="preview-col">
+          ${this.renderPreviewStage(scan)}
+        </section>
+      </div>
     `;
   }
 
@@ -629,6 +657,12 @@ export class GifCompressorApp {
 
     slider?.addEventListener('input', () => {
       this.targetBytes = this.clampTargetBytes(Number(slider.value));
+      const minBytes = Number(slider.min);
+      const maxBytes = Number(slider.max);
+      slider.style.setProperty(
+        '--slider-pct',
+        `${this.computeSliderPercent(minBytes, maxBytes).toFixed(2)}%`,
+      );
       if (sizeInput) {
         sizeInput.value = useMbUnit
           ? (this.targetBytes / (1024 * 1024)).toFixed(2)

@@ -40,7 +40,8 @@ export class CodecWorkerPool {
     requestedWorkers?: number,
   ): Promise<CodecWorkerPool> {
     const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 4;
-    const count = Math.max(2, Math.min(12, requestedWorkers ?? (hw || 4)));
+    // Cap at 6 workers: saturates 4-wide encode waves & 5 palette tiers while halving WASM/V8 RAM
+    const count = Math.max(2, Math.min(6, requestedWorkers ?? (hw || 4)));
     const pool = new CodecWorkerPool(count);
 
     const initPromises: Promise<void>[] = [];

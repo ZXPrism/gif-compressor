@@ -6,6 +6,7 @@ interface CodecWasmExports {
   wasm_free(ptr: number, size: number): void;
   wasm_last_ptr(): number;
   wasm_last_len(): number;
+  wasm_release_last(): void;
   wasm_scan_gif(dataPtr: number, dataLen: number): number;
   wasm_decode_batch(gifPtr: number, gifLen: number, descsPtr: number, frameCount: number): number;
   wasm_build_palette_rgba(rgbaPtr: number, rgbaLen: number, maxColors: number): number;
@@ -91,11 +92,12 @@ export class WasmCodec {
     const ptr = this.exports.wasm_last_ptr();
     const len = this.exports.wasm_last_len();
     if (ptr === 0 || len === 0) {
+      this.exports.wasm_release_last();
       return new Uint8Array(0);
     }
     const copy = new Uint8Array(len);
     copy.set(new Uint8Array(this.exports.memory.buffer, ptr, len));
-    this.exports.wasm_free(ptr, len);
+    this.exports.wasm_release_last();
     return copy;
   }
 

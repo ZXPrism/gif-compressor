@@ -39,6 +39,10 @@ const MAX_CACHED_SUBRECT_PIXELS = 220_000_000;
 const TARGET_CHUNK_RGBA_BYTES = 36 * 1024 * 1024;
 /** Target VRAM ceiling for burst snapshots (~44MB). */
 const MAX_BURST_VRAM_BYTES = 44 * 1024 * 1024;
+/** Soft ceiling for simultaneous in-flight probe/chunk pixel buffers in worker RAM. */
+const MAX_INFLIGHT_ENCODE_BYTES = 20 * 1024 * 1024;
+/** Cap on total quantized pixels retained in RAM for surgical overshoot re-encoding. */
+const MAX_RETAINED_FIX_BYTES = 16 * 1024 * 1024;
 
 export interface ProgressEvent {
   readonly phase: 'scan' | 'decode' | 'probe' | 'compress' | 'overshoot-fix' | 'mux';
@@ -253,9 +257,9 @@ export class GifCompressorEngine {
     this.scanInfo = scan;
     this.lastScanMs = scanMs;
 
-    // 2. Choose burst plan bounded by GPU VRAM budget
+    // 2. Choose burst plan bounded by GPU VRAM budget (min 3 frames so 4K stays <= ~95MB VRAM)
     const canvasBytes = Math.max(4, scan.width * scan.height * 4);
-    const maxSnapshots = Math.max(4, Math.min(24, Math.floor(MAX_BURST_VRAM_BYTES / canvasBytes)));
+    const maxSnapshots = Math.max(3, Math.min(24, Math.floor(MAX_BURST_VRAM_BYTES / canvasBytes)));
     const burstPlan = selectStratifiedBursts(scan, maxSnapshots);
     this.burstPlan = burstPlan;
 
@@ -298,6 +302,7 @@ export class GifCompressorEngine {
     const samples = await this.probePriorityCurve(priority);
     const probeMs = performance.now() - tProbe0;
     this.lastProbeMs = probeMs;
+    this.gpu.releaseScratchBuffers();
 
     const minEstimatedBytes = samples.reduce(
       (min, s) => Math.min(min, s.estimatedBytes),
@@ -330,7 +335,12 @@ export class GifCompressorEngine {
     if (cached) {
       return cached;
     }
-    return this.probePriorityCurve(priority);
+    if (!this.gpu.hasBurstSnapshots() && this.rawBytes && this.scanInfo && this.burstPlan) {
+      await this.captureBurstsAndCollectSamples(this.rawBytes, this.scanInfo, this.burstPlan);
+    }
+    const samples = await this.probePriorityCurve(priority);
+    this.gpu.releaseScratchBuffers();
+    return samples;
   }
 
   /**
@@ -370,6 +380,11 @@ export class GifCompressorEngine {
 
     const tTotal0 = performance.now();
     const samples = await this.ensurePriorityCurve(priority);
+    // For ultra-high-res canvases (e.g. 4K where bursts > 44MB), release burst snapshots
+    // before the compression pass so burst VRAM and pass buffers never overlap.
+    if (this.gpu.getBurstSnapshotsBytes() > MAX_BURST_VRAM_BYTES) {
+      this.gpu.releaseBurstSnapshots();
+    }
     const clampedTarget = Math.max(1024, Math.min(targetBytes, rawBytes.byteLength));
 
     // Aim for 95.5% of target on Pass 1 so closed-loop VBV lands cleanly under target without overshoot
@@ -490,6 +505,7 @@ export class GifCompressorEngine {
     }
 
     // Stage 4: Zero-overhead Mux (Header + Encoded Chunks + Trailer 0x3B)
+    this.gpu.releaseScratchBuffers();
     onProgress?.({ phase: 'mux', fraction: 0.98, detail: 'Assembling final GIF…' });
     const tMux0 = performance.now();
     const finalBytes = new Uint8Array(passResult.totalBytes);
@@ -837,7 +853,9 @@ export class GifCompressorEngine {
       throw new Error('GIF not loaded');
     }
 
-    const encodePromises: Promise<CurveSample>[] = [];
+    const samples: CurveSample[] = [];
+    let pendingJobs: Promise<CurveSample>[] = [];
+    let pendingBytes = 0;
 
     for (const u of PROBE_U_VALUES) {
       const params = evaluateLadder(u, priority, scan.frameCount);
@@ -899,6 +917,7 @@ export class GifCompressorEngine {
       }
 
       const subEncodeJobs: Promise<number>[] = [];
+      let probePixelsBytes = 0;
       for (const [scKey, bucket] of keptSlotsByScene.entries()) {
         const paletteRgb = this.getPaletteForScene(scKey, params.tableSize);
         const gpuChunk = await this.gpu.quantizeBurstSnapshots({
@@ -921,6 +940,7 @@ export class GifCompressorEngine {
           bucket.useLct,
         );
 
+        probePixelsBytes += gpuChunk.pixels.byteLength;
         subEncodeJobs.push(
           this.workers
             .encodeChunk(
@@ -960,10 +980,20 @@ export class GifCompressorEngine {
         };
       });
 
-      encodePromises.push(job);
+      pendingJobs.push(job);
+      pendingBytes += probePixelsBytes;
+
+      // Keep small/medium probes 100% parallel, but bound concurrent 4K probe RAM
+      if (pendingBytes >= MAX_INFLIGHT_ENCODE_BYTES) {
+        samples.push(...(await Promise.all(pendingJobs)));
+        pendingJobs = [];
+        pendingBytes = 0;
+      }
     }
 
-    const samples = await Promise.all(encodePromises);
+    if (pendingJobs.length > 0) {
+      samples.push(...(await Promise.all(pendingJobs)));
+    }
     samples.sort((a, b) => a.u - b.u);
     this.curvesByPriority.set(priority, samples);
     return samples;
@@ -1069,6 +1099,7 @@ export class GifCompressorEngine {
 
     const encodedChunks = new Array<Uint8Array>(chunks.length);
     const retainedChunks: ChunkRetention[] = [];
+    let retainedBytes = 0;
     const maxRetained = 4;
 
     let gpuMs = 0;
@@ -1077,6 +1108,7 @@ export class GifCompressorEngine {
     let emittedFrameCount = 0;
     let prevMeta: GifFrameMeta | null = null;
     const inFlightEncodes: Promise<void>[] = [];
+    let inFlightEncodeBytes = 0;
 
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       const ch = chunks[cIdx];
@@ -1184,8 +1216,9 @@ export class GifCompressorEngine {
       );
       emittedFrameCount += descs.length;
 
-      // Keep a compact copy for surgical overshoot fix only for small/medium chunk budgets
-      const keepCopyForFix = gpuOut.pixels.byteLength <= 12 * 1024 * 1024;
+      // Keep a compact copy for surgical overshoot fix within a strict RAM ceiling
+      const chunkPxBytes = gpuOut.pixels.byteLength;
+      const keepCopyForFix = chunkPxBytes <= 10 * 1024 * 1024;
       const pixelsForRetention = keepCopyForFix ? gpuOut.pixels.slice() : null;
 
       if (encodeWallStart === 0) {
@@ -1219,7 +1252,11 @@ export class GifCompressorEngine {
               encodedBytes: encoded.byteLength,
               lambdaUsed: lambdaCaptured,
             });
-            if (retainedChunks.length > maxRetained) {
+            retainedBytes += pixelsForRetention.byteLength;
+            while (
+              retainedChunks.length > maxRetained ||
+              (retainedChunks.length > 1 && retainedBytes > MAX_RETAINED_FIX_BYTES)
+            ) {
               // Evict lightest chunk so RAM stays tightly bounded
               let minIdx = 0;
               for (let r = 1; r < retainedChunks.length; r++) {
@@ -1229,16 +1266,25 @@ export class GifCompressorEngine {
                   minIdx = r;
                 }
               }
-              retainedChunks.splice(minIdx, 1);
+              const evicted = retainedChunks.splice(minIdx, 1)[0];
+              if (evicted) {
+                retainedBytes -= evicted.pixels.byteLength;
+              }
             }
           }
         });
 
       inFlightEncodes.push(encodePromise);
+      inFlightEncodeBytes += chunkPxBytes;
 
-      // Keep pipeline wave-synchronized every few chunks so VBV feedback stays fresh
-      if (inFlightEncodes.length >= Math.min(4, this.workerCount)) {
+      // Keep pipeline wave-synchronized by chunk count AND byte budget so VBV feedback stays fresh
+      // and multi-worker WASM RAM stays bounded on 4K frames.
+      if (
+        inFlightEncodes.length >= Math.min(4, this.workerCount) ||
+        inFlightEncodeBytes >= MAX_INFLIGHT_ENCODE_BYTES
+      ) {
         await Promise.all(inFlightEncodes.splice(0, inFlightEncodes.length));
+        inFlightEncodeBytes = 0;
       }
     }
 
@@ -1271,7 +1317,7 @@ export class GifCompressorEngine {
   private computeChunkFrameCount(srcW: number, srcH: number): number {
     const rgbaPerFrame = Math.max(1, srcW * srcH * 4);
     const byMem = Math.floor(TARGET_CHUNK_RGBA_BYTES / rgbaPerFrame);
-    return Math.max(4, Math.min(36, byMem));
+    return Math.max(2, Math.min(36, byMem));
   }
 
   /**
@@ -1315,7 +1361,9 @@ export class GifCompressorEngine {
       paletteIndices[i] = palIdx;
     }
 
-    const subrectBytes = new Uint8Array(Math.max(4, totalSubBytes));
+    // Pre-align to 4-byte boundary so WebGPU upload avoids allocating a second padded copy
+    const alignedSubBytes = Math.max(4, Math.ceil(totalSubBytes / 4) * 4);
+    const subrectBytes = new Uint8Array(alignedSubBytes);
     for (let i = 0; i < count; i++) {
       const sub = subrects[i];
       if (sub && sub.byteLength > 0) {

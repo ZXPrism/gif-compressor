@@ -131,6 +131,13 @@ describe('rate-controller', () => {
         plan.snapshotFrameIndices[i - 1] ?? -1,
       );
     }
+
+    // Strictly respect small snapshot caps (e.g. 4K VRAM ceilings)
+    for (const cap of [2, 3, 4, 5, 6, 8, 12, 24]) {
+      const capped = selectStratifiedBursts(scan, cap);
+      expect(capped.snapshotFrameIndices.length).toBeLessThanOrEqual(cap);
+      expect(capped.snapshotFrameIndices.length).toBeGreaterThanOrEqual(2);
+    }
   });
 
   it('extrapolates full GIF bytes cleanly from burst probe', () => {

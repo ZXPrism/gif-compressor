@@ -56,9 +56,20 @@ export function selectStratifiedBursts(scan: GifScanInfo, maxSnapshots: number):
     };
   }
 
-  // Pick up to 4 bursts of 5-6 consecutive frames spaced evenly across the GIF
-  const burstCount = Math.min(4, Math.max(2, Math.floor(clampedMax / 5)));
-  const burstLen = Math.max(3, Math.min(6, Math.floor(clampedMax / burstCount)));
+  // Pick up to 4 bursts of consecutive frames spaced evenly across the GIF,
+  // strictly guaranteeing total snapshots <= clampedMax so VRAM caps are never exceeded.
+  let burstCount: number;
+  let burstLen: number;
+  if (clampedMax <= 3) {
+    burstCount = 1;
+    burstLen = clampedMax;
+  } else if (clampedMax < 6) {
+    burstCount = 2;
+    burstLen = Math.floor(clampedMax / 2);
+  } else {
+    burstCount = Math.min(4, Math.max(2, Math.floor(clampedMax / 5)));
+    burstLen = Math.max(3, Math.min(6, Math.floor(clampedMax / burstCount)));
+  }
   const windows: BurstWindow[] = [];
   const used = new Set<number>();
 

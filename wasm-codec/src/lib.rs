@@ -16,9 +16,8 @@ use oklab::PaletteLut;
 use quantize::{build_palette_from_indexed_hist, build_palette_from_rgba};
 use scanner::{scan_gif, serialize_scan_result};
 
-// Result buffer descriptor stored at fixed offsets via getters to keep ABI trivial & wasm32-safe.
-static mut LAST_RESULT_PTR: usize = 0;
-static mut LAST_RESULT_LEN: usize = 0;
+// Result buffer owned directly by Rust so encoders/decoders transfer ownership with zero extra copy.
+static mut LAST_RESULT: Vec<u8> = Vec::new();
 
 #[no_mangle]
 pub extern "C" fn wasm_alloc(size: usize) -> *mut u8 {
@@ -44,34 +43,39 @@ pub extern "C" fn wasm_free(ptr: *mut u8, size: usize) {
 
 #[no_mangle]
 pub extern "C" fn wasm_last_ptr() -> usize {
-    unsafe { LAST_RESULT_PTR }
+    unsafe {
+        let vec = &*std::ptr::addr_of!(LAST_RESULT);
+        if vec.is_empty() {
+            0
+        } else {
+            vec.as_ptr() as usize
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn wasm_last_len() -> usize {
-    unsafe { LAST_RESULT_LEN }
+    unsafe { (*std::ptr::addr_of!(LAST_RESULT)).len() }
 }
 
-/// Allocate a buffer via `wasm_alloc`, copy `bytes` into it, and expose pointer+length via
-/// `wasm_last_ptr` / `wasm_last_len`. Caller MUST free with `wasm_free(ptr, len)`.
-fn stash_bytes(bytes: &[u8]) -> i32 {
-    if bytes.is_empty() {
-        unsafe {
-            LAST_RESULT_PTR = 0;
-            LAST_RESULT_LEN = 0;
-        }
-        return 0;
-    }
-    let ptr = wasm_alloc(bytes.len());
-    if ptr.is_null() {
-        return -1;
-    }
+#[no_mangle]
+pub extern "C" fn wasm_release_last() {
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        LAST_RESULT_PTR = ptr as usize;
-        LAST_RESULT_LEN = bytes.len();
+        *std::ptr::addr_of_mut!(LAST_RESULT) = Vec::new();
+    }
+}
+
+/// Transfer ownership of an already-allocated `Vec<u8>` directly to `LAST_RESULT` (zero copy).
+/// Caller MUST release via `wasm_release_last()`.
+fn stash_vec(v: Vec<u8>) -> i32 {
+    unsafe {
+        *std::ptr::addr_of_mut!(LAST_RESULT) = v;
     }
     0
+}
+
+fn stash_bytes(bytes: &[u8]) -> i32 {
+    stash_vec(bytes.to_vec())
 }
 
 /// Scan GIF binary buffer and return packed u32 metadata array.
@@ -117,11 +121,7 @@ pub extern "C" fn wasm_decode_batch(
         total_pixels = total_pixels.saturating_add(w.saturating_mul(h));
     }
 
-    let out_ptr = wasm_alloc(total_pixels.max(1));
-    if out_ptr.is_null() {
-        return -1;
-    }
-    let out = unsafe { slice::from_raw_parts_mut(out_ptr, total_pixels) };
+    let mut out = vec![0u8; total_pixels];
 
     let mut decoder = LzwDecoder::new();
     let mut cursor = 0usize;
@@ -149,11 +149,7 @@ pub extern "C" fn wasm_decode_batch(
         cursor += px_len;
     }
 
-    unsafe {
-        LAST_RESULT_PTR = out_ptr as usize;
-        LAST_RESULT_LEN = total_pixels;
-    }
-    0
+    stash_vec(out)
 }
 
 /// Build an Oklab-refined palette of `max_colors` (<=255) from sampled RGBA bytes.
@@ -168,7 +164,7 @@ pub extern "C" fn wasm_build_palette_rgba(
     }
     let rgba = unsafe { slice::from_raw_parts(rgba_ptr, rgba_len) };
     let pal = build_palette_from_rgba(rgba, max_colors);
-    stash_bytes(&pal)
+    stash_vec(pal)
 }
 
 /// Build an Oklab-refined palette from packed weighted RGB entries:
@@ -190,7 +186,7 @@ pub extern "C" fn wasm_build_palette_weighted(
         weights.push((raw[off], raw[off + 1], raw[off + 2], w));
     }
     let pal = build_palette_from_indexed_hist(&weights, max_colors);
-    stash_bytes(&pal)
+    stash_vec(pal)
 }
 
 /// Encode a chunk of already-quantized indexed frames into valid GIF89a frame byte blocks.
@@ -227,7 +223,7 @@ pub extern "C" fn wasm_encode_chunk(
     let lut = PaletteLut::build(palette, transparent_idx as i16, lambda);
     let mut encoder = LzwEncoder::new();
     let mut crop_buf: Vec<u8> = Vec::new();
-    let mut out = Vec::with_capacity((pixels_len / 3).max(1024));
+    let mut out = Vec::with_capacity((pixels_len / 4).max(1024));
 
     for i in 0..frame_count {
         let base_off = descs[i * 9] as usize;
@@ -285,7 +281,7 @@ pub extern "C" fn wasm_encode_chunk(
         );
     }
 
-    stash_bytes(&out)
+    stash_vec(out)
 }
 
 /// Build GIF89a header + GCT + optional NETSCAPE2.0 loop extension.
@@ -313,7 +309,7 @@ pub extern "C" fn wasm_build_header(
         loop_count as u16,
         include_netscape_loop != 0,
     );
-    stash_bytes(&header)
+    stash_vec(header)
 }
 
 #[cfg(test)]

@@ -559,6 +559,11 @@ export function buildPaletteOklabFloatBuffer(paletteRgb: Uint8Array): Float32Arr
   return out;
 }
 
+interface ScratchBufferSlot {
+  buf: GPUBuffer;
+  size: number;
+}
+
 /**
  * WebGPU Compute Pipeline for GIF compositing, downscaling, Oklab quantization,
  * temporal deadband stabilization, and dirty-rect bounding box extraction.
@@ -576,6 +581,7 @@ export class GpuGifPipeline {
   private canvasW = 0;
   private canvasH = 0;
   private canvasBuf: GPUBuffer | null = null;
+  // Lazily allocated only if a frame actually uses GIF disposal method 3 (Restore to Previous)
   private prevCanvasBuf: GPUBuffer | null = null;
 
   private dispOutW = 0;
@@ -583,9 +589,21 @@ export class GpuGifPipeline {
   private displayedIdxBuf: GPUBuffer | null = null;
 
   private burstSnapshotsBuf: GPUBuffer | null = null;
+  private burstSnapshotsBytes = 0;
   private burstSnapshotCount = 0;
   private burstSrcW = 0;
   private burstSrcH = 0;
+
+  // Pooled per-chunk scratch buffers (eliminates Dawn/D3D12 create/destroy slab churn!)
+  private scratchSubrect: ScratchBufferSlot | null = null;
+  private scratchSrcPal: ScratchBufferSlot | null = null;
+  private scratchCompUniform: ScratchBufferSlot | null = null;
+  private scratchClearUniform: ScratchBufferSlot | null = null;
+  private scratchQuantUniform: ScratchBufferSlot | null = null;
+  private scratchOutFrames: ScratchBufferSlot | null = null;
+  private scratchStats: ScratchBufferSlot | null = null;
+  private scratchOutReadback: ScratchBufferSlot | null = null;
+  private scratchStatsReadback: ScratchBufferSlot | null = null;
 
   private paletteOklabBuf: GPUBuffer;
 
@@ -745,6 +763,80 @@ export class GpuGifPipeline {
     );
   }
 
+  private acquireScratch(
+    current: ScratchBufferSlot | null,
+    minBytes: number,
+    usage: GPUBufferUsageFlags,
+  ): ScratchBufferSlot {
+    const needed = Math.max(4, alignUp(minBytes, 4));
+    // Reuse existing buffer if big enough and not wildly oversized (>4x & >4MB)
+    if (
+      current &&
+      current.size >= needed &&
+      (current.size <= 4 * 1024 * 1024 || current.size <= needed * 4)
+    ) {
+      return current;
+    }
+    current?.buf.destroy();
+    return {
+      buf: this.device.createBuffer({ size: needed, usage }),
+      size: needed,
+    };
+  }
+
+  private writeAlignedSubrects(dst: GPUBuffer, subrectBytes: Uint8Array, paddedLen: number): void {
+    if (subrectBytes.byteLength === 0) {
+      return;
+    }
+    if ((subrectBytes.byteLength & 3) === 0) {
+      this.device.queue.writeBuffer(
+        dst,
+        0,
+        subrectBytes.buffer,
+        subrectBytes.byteOffset,
+        subrectBytes.byteLength,
+      );
+      return;
+    }
+    const aligned = new Uint8Array(paddedLen);
+    aligned.set(subrectBytes);
+    this.device.queue.writeBuffer(dst, 0, aligned);
+  }
+
+  private ensureCanvas(srcW: number, srcH: number): void {
+    const srcBytes = Math.max(4, srcW * srcH * 4);
+    if (!this.canvasBuf || this.canvasW !== srcW || this.canvasH !== srcH) {
+      this.canvasBuf?.destroy();
+      this.prevCanvasBuf?.destroy();
+      this.prevCanvasBuf = null;
+      this.canvasW = srcW;
+      this.canvasH = srcH;
+      this.canvasBuf = this.device.createBuffer({
+        size: srcBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+    }
+  }
+
+  private ensurePrevCanvas(srcW: number, srcH: number): GPUBuffer {
+    if (!this.prevCanvasBuf) {
+      const srcBytes = Math.max(4, srcW * srcH * 4);
+      this.prevCanvasBuf = this.device.createBuffer({
+        size: srcBytes,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+    }
+    return this.prevCanvasBuf;
+  }
+
+  public hasBurstSnapshots(): boolean {
+    return this.burstSnapshotsBuf !== null;
+  }
+
+  public getBurstSnapshotsBytes(): number {
+    return this.burstSnapshotsBytes;
+  }
+
   /** Reset persistent source & displayed canvases for the start of a GIF pass or burst. */
   public resetSession(
     srcW: number,
@@ -754,20 +846,7 @@ export class GpuGifPipeline {
     transparentIdx: number,
   ): void {
     const srcBytes = Math.max(4, srcW * srcH * 4);
-    if (!this.canvasBuf || !this.prevCanvasBuf || this.canvasW !== srcW || this.canvasH !== srcH) {
-      this.canvasBuf?.destroy();
-      this.prevCanvasBuf?.destroy();
-      this.canvasW = srcW;
-      this.canvasH = srcH;
-      this.canvasBuf = this.device.createBuffer({
-        size: srcBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this.prevCanvasBuf = this.device.createBuffer({
-        size: srcBytes,
-        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-    }
+    this.ensureCanvas(srcW, srcH);
 
     const outStrideWords = Math.ceil(outW / 4);
     const dispBytes = Math.max(4, outStrideWords * outH * 4);
@@ -783,8 +862,12 @@ export class GpuGifPipeline {
 
     // Clear source canvas to transparent (0) and displayedIdx to transparentIdx packed 4x per u32
     const enc = this.device.createCommandEncoder();
-    enc.clearBuffer(this.canvasBuf, 0, srcBytes);
-    enc.clearBuffer(this.prevCanvasBuf, 0, srcBytes);
+    if (this.canvasBuf) {
+      enc.clearBuffer(this.canvasBuf, 0, srcBytes);
+    }
+    if (this.prevCanvasBuf) {
+      enc.clearBuffer(this.prevCanvasBuf, 0, srcBytes);
+    }
     this.device.queue.submit([enc.finish()]);
 
     const fillWord =
@@ -843,7 +926,7 @@ export class GpuGifPipeline {
       ditherStrength,
     } = options;
 
-    if (!this.canvasBuf || !this.prevCanvasBuf || !this.displayedIdxBuf) {
+    if (!this.canvasBuf || !this.displayedIdxBuf) {
       throw new Error('GPU session not initialized; call resetSession first');
     }
 
@@ -853,23 +936,23 @@ export class GpuGifPipeline {
     const totalOutWords = Math.max(1, emittedCount * frameWordCount);
     const totalOutBytes = totalOutWords * 4;
 
-    // Upload subrects padded to 4-byte multiple
+    // Upload subrects padded to 4-byte multiple (pooled scratch buffer, zero-copy when aligned)
     const paddedSubLen = Math.max(4, alignUp(subrectBytes.byteLength, 4));
-    const subrectBuf = this.device.createBuffer({
-      size: paddedSubLen,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    if (subrectBytes.byteLength > 0) {
-      const aligned = new Uint8Array(paddedSubLen);
-      aligned.set(subrectBytes);
-      this.device.queue.writeBuffer(subrectBuf, 0, aligned);
-    }
+    this.scratchSubrect = this.acquireScratch(
+      this.scratchSubrect,
+      paddedSubLen,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    );
+    const subrectBuf = this.scratchSubrect.buf;
+    this.writeAlignedSubrects(subrectBuf, subrectBytes, paddedSubLen);
 
     const palByteLen = Math.max(4, srcPalettesRgba.byteLength);
-    const srcPalBuf = this.device.createBuffer({
-      size: palByteLen,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchSrcPal = this.acquireScratch(
+      this.scratchSrcPal,
+      palByteLen,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    );
+    const srcPalBuf = this.scratchSrcPal.buf;
     if (srcPalettesRgba.byteLength > 0) {
       this.device.queue.writeBuffer(
         srcPalBuf,
@@ -948,32 +1031,40 @@ export class GpuGifPipeline {
       prevMeta = f.meta;
     }
 
-    const compUniformBuf = this.device.createBuffer({
-      size: compUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchCompUniform = this.acquireScratch(
+      this.scratchCompUniform,
+      compUniformBytes,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const compUniformBuf = this.scratchCompUniform.buf;
     this.device.queue.writeBuffer(compUniformBuf, 0, compUniformData);
 
-    const clearUniformBuf = this.device.createBuffer({
-      size: clearUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchClearUniform = this.acquireScratch(
+      this.scratchClearUniform,
+      clearUniformBytes,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const clearUniformBuf = this.scratchClearUniform.buf;
     if (clearSlotCount > 0) {
       this.device.queue.writeBuffer(clearUniformBuf, 0, clearUniformData);
     }
 
-    const quantUniformBuf = this.device.createBuffer({
-      size: quantUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchQuantUniform = this.acquireScratch(
+      this.scratchQuantUniform,
+      quantUniformBytes,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const quantUniformBuf = this.scratchQuantUniform.buf;
     if (emittedCount > 0) {
       this.device.queue.writeBuffer(quantUniformBuf, 0, quantUniformData);
     }
 
-    const outFramesBuf = this.device.createBuffer({
-      size: totalOutBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
+    this.scratchOutFrames = this.acquireScratch(
+      this.scratchOutFrames,
+      totalOutBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    );
+    const outFramesBuf = this.scratchOutFrames.buf;
 
     const statsCount = Math.max(1, emittedCount);
     const statsBytes = statsCount * 6 * 4;
@@ -986,20 +1077,26 @@ export class GpuGifPipeline {
       initStats[k * 6 + 4] = 0; // changedCount
       initStats[k * 6 + 5] = 0; // opaqueToTransCount
     }
-    const statsBuf = this.device.createBuffer({
-      size: statsBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+    this.scratchStats = this.acquireScratch(
+      this.scratchStats,
+      statsBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    );
+    const statsBuf = this.scratchStats.buf;
     this.device.queue.writeBuffer(statsBuf, 0, initStats);
 
-    const outReadbackBuf = this.device.createBuffer({
-      size: totalOutBytes,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    const statsReadbackBuf = this.device.createBuffer({
-      size: statsBytes,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
+    this.scratchOutReadback = this.acquireScratch(
+      this.scratchOutReadback,
+      totalOutBytes,
+      GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    );
+    const outReadbackBuf = this.scratchOutReadback.buf;
+    this.scratchStatsReadback = this.acquireScratch(
+      this.scratchStatsReadback,
+      statsBytes,
+      GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    );
+    const statsReadbackBuf = this.scratchStatsReadback.buf;
 
     const compBindGroup = this.device.createBindGroup({
       layout: this.compositeLayout,
@@ -1056,13 +1153,15 @@ export class GpuGifPipeline {
             pass.end();
           }
         } else if (prevForDisp.disposal === 3) {
-          encoder.copyBufferToBuffer(this.prevCanvasBuf, 0, this.canvasBuf, 0, canvasBytes);
+          const prevBuf = this.ensurePrevCanvas(srcW, srcH);
+          encoder.copyBufferToBuffer(prevBuf, 0, this.canvasBuf, 0, canvasBytes);
         }
       }
 
       // 2. If THIS frame uses disposal 3 (Restore to Previous), snapshot canvas before drawing it
       if (f.meta.disposal === 3) {
-        encoder.copyBufferToBuffer(this.canvasBuf, 0, this.prevCanvasBuf, 0, canvasBytes);
+        const prevBuf = this.ensurePrevCanvas(srcW, srcH);
+        encoder.copyBufferToBuffer(this.canvasBuf, 0, prevBuf, 0, canvasBytes);
       }
 
       // 3. Composite this frame's indexed subrect onto GPU canvas
@@ -1098,16 +1197,16 @@ export class GpuGifPipeline {
 
     if (emittedCount > 0) {
       await Promise.all([
-        outReadbackBuf.mapAsync(GPUMapMode.READ),
-        statsReadbackBuf.mapAsync(GPUMapMode.READ),
+        outReadbackBuf.mapAsync(GPUMapMode.READ, 0, totalOutBytes),
+        statsReadbackBuf.mapAsync(GPUMapMode.READ, 0, statsBytes),
       ]);
 
-      const mappedOut = new Uint8Array(outReadbackBuf.getMappedRange());
+      const mappedOut = new Uint8Array(outReadbackBuf.getMappedRange(0, totalOutBytes));
       pixels = new Uint8Array(mappedOut.byteLength);
       pixels.set(mappedOut);
       outReadbackBuf.unmap();
 
-      const mappedStats = new Uint32Array(statsReadbackBuf.getMappedRange());
+      const mappedStats = new Uint32Array(statsReadbackBuf.getMappedRange(0, statsBytes));
       for (let k = 0; k < emittedCount; k++) {
         stats.push({
           minX: mappedStats[k * 6] ?? 0xffff,
@@ -1120,16 +1219,6 @@ export class GpuGifPipeline {
       }
       statsReadbackBuf.unmap();
     }
-
-    subrectBuf.destroy();
-    srcPalBuf.destroy();
-    compUniformBuf.destroy();
-    clearUniformBuf.destroy();
-    quantUniformBuf.destroy();
-    outFramesBuf.destroy();
-    statsBuf.destroy();
-    outReadbackBuf.destroy();
-    statsReadbackBuf.destroy();
 
     return {
       pixels,
@@ -1147,33 +1236,25 @@ export class GpuGifPipeline {
    */
   public beginBurstCapture(srcW: number, srcH: number, totalSnapshots: number): void {
     const canvasBytes = Math.max(4, srcW * srcH * 4);
-    if (!this.canvasBuf || !this.prevCanvasBuf || this.canvasW !== srcW || this.canvasH !== srcH) {
-      this.canvasBuf?.destroy();
-      this.prevCanvasBuf?.destroy();
-      this.canvasW = srcW;
-      this.canvasH = srcH;
-      this.canvasBuf = this.device.createBuffer({
-        size: canvasBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this.prevCanvasBuf = this.device.createBuffer({
-        size: canvasBytes,
-        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-    }
+    this.ensureCanvas(srcW, srcH);
 
     this.burstSnapshotsBuf?.destroy();
     this.burstSnapshotCount = Math.max(1, totalSnapshots);
     this.burstSrcW = srcW;
     this.burstSrcH = srcH;
+    this.burstSnapshotsBytes = canvasBytes * this.burstSnapshotCount;
     this.burstSnapshotsBuf = this.device.createBuffer({
-      size: canvasBytes * this.burstSnapshotCount,
+      size: this.burstSnapshotsBytes,
       usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
 
     const enc = this.device.createCommandEncoder();
-    enc.clearBuffer(this.canvasBuf, 0, canvasBytes);
-    enc.clearBuffer(this.prevCanvasBuf, 0, canvasBytes);
+    if (this.canvasBuf) {
+      enc.clearBuffer(this.canvasBuf, 0, canvasBytes);
+    }
+    if (this.prevCanvasBuf) {
+      enc.clearBuffer(this.prevCanvasBuf, 0, canvasBytes);
+    }
     this.device.queue.submit([enc.finish()]);
   }
 
@@ -1195,26 +1276,26 @@ export class GpuGifPipeline {
     readonly prevFrameMeta: GifFrameMeta | null;
   }): void {
     const { srcW, srcH, subrectBytes, srcPalettesRgba, frames } = options;
-    if (!this.canvasBuf || !this.prevCanvasBuf || !this.burstSnapshotsBuf) {
+    if (!this.canvasBuf || !this.burstSnapshotsBuf) {
       throw new Error('Burst capture session not initialized');
     }
 
     const paddedSubLen = Math.max(4, alignUp(subrectBytes.byteLength, 4));
-    const subrectBuf = this.device.createBuffer({
-      size: paddedSubLen,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    if (subrectBytes.byteLength > 0) {
-      const aligned = new Uint8Array(paddedSubLen);
-      aligned.set(subrectBytes);
-      this.device.queue.writeBuffer(subrectBuf, 0, aligned);
-    }
+    this.scratchSubrect = this.acquireScratch(
+      this.scratchSubrect,
+      paddedSubLen,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    );
+    const subrectBuf = this.scratchSubrect.buf;
+    this.writeAlignedSubrects(subrectBuf, subrectBytes, paddedSubLen);
 
     const palByteLen = Math.max(4, srcPalettesRgba.byteLength);
-    const srcPalBuf = this.device.createBuffer({
-      size: palByteLen,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchSrcPal = this.acquireScratch(
+      this.scratchSrcPal,
+      palByteLen,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    );
+    const srcPalBuf = this.scratchSrcPal.buf;
     if (srcPalettesRgba.byteLength > 0) {
       this.device.queue.writeBuffer(
         srcPalBuf,
@@ -1270,16 +1351,20 @@ export class GpuGifPipeline {
       prevMeta = f.meta;
     }
 
-    const compUniformBuf = this.device.createBuffer({
-      size: compUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchCompUniform = this.acquireScratch(
+      this.scratchCompUniform,
+      compUniformBytes,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const compUniformBuf = this.scratchCompUniform.buf;
     this.device.queue.writeBuffer(compUniformBuf, 0, compUniformData);
 
-    const clearUniformBuf = this.device.createBuffer({
-      size: clearUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchClearUniform = this.acquireScratch(
+      this.scratchClearUniform,
+      clearUniformBytes,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const clearUniformBuf = this.scratchClearUniform.buf;
     if (clearSlotCount > 0) {
       this.device.queue.writeBuffer(clearUniformBuf, 0, clearUniformData);
     }
@@ -1326,12 +1411,14 @@ export class GpuGifPipeline {
             pass.end();
           }
         } else if (prevForDisp.disposal === 3) {
-          encoder.copyBufferToBuffer(this.prevCanvasBuf, 0, this.canvasBuf, 0, canvasBytes);
+          const prevBuf = this.ensurePrevCanvas(srcW, srcH);
+          encoder.copyBufferToBuffer(prevBuf, 0, this.canvasBuf, 0, canvasBytes);
         }
       }
 
       if (f.meta.disposal === 3) {
-        encoder.copyBufferToBuffer(this.canvasBuf, 0, this.prevCanvasBuf, 0, canvasBytes);
+        const prevBuf = this.ensurePrevCanvas(srcW, srcH);
+        encoder.copyBufferToBuffer(this.canvasBuf, 0, prevBuf, 0, canvasBytes);
       }
 
       if (f.meta.width > 0 && f.meta.height > 0) {
@@ -1356,11 +1443,6 @@ export class GpuGifPipeline {
     }
 
     this.device.queue.submit([encoder.finish()]);
-
-    subrectBuf.destroy();
-    srcPalBuf.destroy();
-    compUniformBuf.destroy();
-    clearUniformBuf.destroy();
   }
 
   /**
@@ -1444,16 +1526,20 @@ export class GpuGifPipeline {
       quantF32[qOff + 11] = ditherStrength;
     }
 
-    const quantUniformBuf = this.device.createBuffer({
-      size: quantUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.scratchQuantUniform = this.acquireScratch(
+      this.scratchQuantUniform,
+      quantUniformBytes,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const quantUniformBuf = this.scratchQuantUniform.buf;
     this.device.queue.writeBuffer(quantUniformBuf, 0, quantUniformData);
 
-    const outFramesBuf = this.device.createBuffer({
-      size: totalOutBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
+    this.scratchOutFrames = this.acquireScratch(
+      this.scratchOutFrames,
+      totalOutBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    );
+    const outFramesBuf = this.scratchOutFrames.buf;
 
     const statsCount = Math.max(1, count);
     const statsBytes = statsCount * 6 * 4;
@@ -1466,20 +1552,26 @@ export class GpuGifPipeline {
       initStats[k * 6 + 4] = 0;
       initStats[k * 6 + 5] = 0;
     }
-    const statsBuf = this.device.createBuffer({
-      size: statsBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+    this.scratchStats = this.acquireScratch(
+      this.scratchStats,
+      statsBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    );
+    const statsBuf = this.scratchStats.buf;
     this.device.queue.writeBuffer(statsBuf, 0, initStats);
 
-    const outReadbackBuf = this.device.createBuffer({
-      size: totalOutBytes,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    const statsReadbackBuf = this.device.createBuffer({
-      size: statsBytes,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
+    this.scratchOutReadback = this.acquireScratch(
+      this.scratchOutReadback,
+      totalOutBytes,
+      GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    );
+    const outReadbackBuf = this.scratchOutReadback.buf;
+    this.scratchStatsReadback = this.acquireScratch(
+      this.scratchStatsReadback,
+      statsBytes,
+      GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    );
+    const statsReadbackBuf = this.scratchStatsReadback.buf;
 
     const quantBindGroup = this.device.createBindGroup({
       layout: this.quantizeLayout,
@@ -1515,16 +1607,16 @@ export class GpuGifPipeline {
     this.device.queue.submit([encoder.finish()]);
 
     await Promise.all([
-      outReadbackBuf.mapAsync(GPUMapMode.READ),
-      statsReadbackBuf.mapAsync(GPUMapMode.READ),
+      outReadbackBuf.mapAsync(GPUMapMode.READ, 0, totalOutBytes),
+      statsReadbackBuf.mapAsync(GPUMapMode.READ, 0, statsBytes),
     ]);
 
-    const mappedOut = new Uint8Array(outReadbackBuf.getMappedRange());
+    const mappedOut = new Uint8Array(outReadbackBuf.getMappedRange(0, totalOutBytes));
     const pixels = new Uint8Array(mappedOut.byteLength);
     pixels.set(mappedOut);
     outReadbackBuf.unmap();
 
-    const mappedStats = new Uint32Array(statsReadbackBuf.getMappedRange());
+    const mappedStats = new Uint32Array(statsReadbackBuf.getMappedRange(0, statsBytes));
     const stats: GpuFrameStats[] = [];
     for (let k = 0; k < count; k++) {
       stats.push({
@@ -1538,12 +1630,6 @@ export class GpuGifPipeline {
     }
     statsReadbackBuf.unmap();
 
-    quantUniformBuf.destroy();
-    outFramesBuf.destroy();
-    statsBuf.destroy();
-    outReadbackBuf.destroy();
-    statsReadbackBuf.destroy();
-
     return {
       pixels,
       outStrideBytes,
@@ -1553,17 +1639,43 @@ export class GpuGifPipeline {
     };
   }
 
+  public releaseScratchBuffers(): void {
+    this.scratchSubrect?.buf.destroy();
+    this.scratchSubrect = null;
+    this.scratchSrcPal?.buf.destroy();
+    this.scratchSrcPal = null;
+    this.scratchCompUniform?.buf.destroy();
+    this.scratchCompUniform = null;
+    this.scratchClearUniform?.buf.destroy();
+    this.scratchClearUniform = null;
+    this.scratchQuantUniform?.buf.destroy();
+    this.scratchQuantUniform = null;
+    this.scratchOutFrames?.buf.destroy();
+    this.scratchOutFrames = null;
+    this.scratchStats?.buf.destroy();
+    this.scratchStats = null;
+    this.scratchOutReadback?.buf.destroy();
+    this.scratchOutReadback = null;
+    this.scratchStatsReadback?.buf.destroy();
+    this.scratchStatsReadback = null;
+  }
+
   public releaseBurstSnapshots(): void {
     this.burstSnapshotsBuf?.destroy();
     this.burstSnapshotsBuf = null;
+    this.burstSnapshotsBytes = 0;
     this.burstSnapshotCount = 0;
   }
 
   public dispose(): void {
+    this.releaseScratchBuffers();
+    this.releaseBurstSnapshots();
     this.canvasBuf?.destroy();
+    this.canvasBuf = null;
     this.prevCanvasBuf?.destroy();
+    this.prevCanvasBuf = null;
     this.displayedIdxBuf?.destroy();
-    this.burstSnapshotsBuf?.destroy();
+    this.displayedIdxBuf = null;
     this.paletteOklabBuf.destroy();
     this.device.destroy();
   }

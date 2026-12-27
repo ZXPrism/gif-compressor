@@ -163,13 +163,11 @@ body {
   border-radius: var(--radius-control);
   background: var(--surface-sub);
   border: 1px dashed var(--border-strong);
-  cursor: pointer;
   transition:
     border-color 0.14s ease,
     background-color 0.14s ease;
 }
 
-.dropzone:hover,
 .dropzone.dragging {
   border-color: var(--text-muted);
   background: #16161b;
@@ -193,16 +191,28 @@ body {
 }
 
 .dropzone h2 {
-  margin: 0 0 6px;
-  font-size: 17px;
+  margin: 0;
+  font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.015em;
 }
 
-.dropzone p {
-  margin: 0 0 22px;
-  font-size: 13.5px;
-  color: var(--text-muted);
+.dropzone-or {
+  width: 140px;
+  margin: 14px 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.dropzone-or::before,
+.dropzone-or::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
 }
 
 .dropzone-progress {
@@ -314,15 +324,6 @@ body {
 .slider-track-fill {
   height: 100%;
   background: var(--bar-fill);
-}
-
-.slider-tick {
-  position: absolute;
-  bottom: 0;
-  width: 1px;
-  height: 6px;
-  transform: translateX(-0.5px);
-  background: var(--border-strong);
 }
 
 .slider {
@@ -446,7 +447,7 @@ body {
   height: 100%;
   background: var(--bar-fill);
   border-right: 1px solid var(--bar-edge);
-  transition: width 0.08s ease-out;
+  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .est-tone-unchanged .est-bar-keep {
@@ -687,6 +688,82 @@ body {
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
+}
+
+/* --- Startup Language Selection Screen --- */
+
+.lang-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-window);
+  overflow: hidden;
+}
+
+.lang-header {
+  padding: 20px 24px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lang-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.lang-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.lang-item {
+  border-bottom: 1px solid var(--border);
+}
+
+.lang-item:last-child {
+  border-bottom: none;
+}
+
+.lang-option {
+  appearance: none;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  padding: 16px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-family: var(--sans);
+  font-size: 15px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.lang-option:hover,
+.lang-option:focus-visible {
+  background: var(--surface-elevated);
+  outline: none;
+}
+
+.lang-option-arrow {
+  width: 16px;
+  height: 16px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+  transition: color 0.12s ease;
+}
+
+.lang-option:hover .lang-option-arrow,
+.lang-option:focus-visible .lang-option-arrow {
+  color: var(--text);
 }
 
 /* --- Startup Compatibility Check Gate (Same Clean Neutral Restraint) --- */

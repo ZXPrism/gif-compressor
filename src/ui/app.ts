@@ -1,12 +1,18 @@
 import { type CompatibilityViewModel, runCompatibilityCheck } from '../engine/compatibility';
 import type { GifCompressorEngine, ProgressEvent } from '../engine/compressor';
+import {
+  createTranslator,
+  isLocaleId,
+  type LocaleId,
+  type MessageKey,
+  type Translator,
+} from '../i18n';
 import type { CompressionResult, GifScanInfo, ProbeReport, QualityPriority } from '../types/gif';
 import { renderCompatibilityView } from './compatibility-view';
+import { renderLanguageView } from './language-view';
 import {
   bytesToLogFraction,
   bytesToSliderPosition,
-  computeSliderDetents,
-  getCleanStepBytes,
   SLIDER_STEPS,
   sliderPositionToBytes,
 } from './size-slider';
@@ -19,6 +25,15 @@ interface EstimateMetricBar {
   readonly deltaText: string;
   readonly tone: 'saving' | 'tradeoff' | 'unchanged';
 }
+
+const PROGRESS_PHASE_KEYS: Readonly<Record<ProgressEvent['phase'], MessageKey>> = {
+  scan: 'progress.scan',
+  decode: 'progress.decode',
+  probe: 'progress.probe',
+  compress: 'progress.compress',
+  'overshoot-fix': 'progress.overshootFix',
+  mux: 'progress.mux',
+};
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) {
@@ -40,7 +55,9 @@ function escapeHtml(text: string): string {
 
 export class GifCompressorApp {
   private readonly root: HTMLElement;
-  private screen: 'compatibility' | 'workspace' = 'compatibility';
+  private screen: 'language' | 'compatibility' | 'workspace' = 'language';
+  private locale: LocaleId = 'zh-CN';
+  private t: Translator = createTranslator('zh-CN');
   private compatModel: CompatibilityViewModel = {
     overallStatus: 'checking',
     checkpoints: [],
@@ -65,6 +82,13 @@ export class GifCompressorApp {
   public constructor(root: HTMLElement) {
     this.root = root;
     this.render();
+  }
+
+  private selectLocale(locale: LocaleId): void {
+    this.locale = locale;
+    this.t = createTranslator(locale);
+    document.documentElement.lang = locale;
+    document.title = this.t('app.title');
     void this.runStartupCheck();
   }
 
@@ -113,7 +137,7 @@ export class GifCompressorApp {
     );
     this.result = null;
     this.resultCurrent = false;
-    this.busyMessage = 'Analyzing GIF…';
+    this.busyMessage = this.t('progress.analyzing');
     this.progressFraction = 0.08;
     this.render();
 
@@ -122,7 +146,7 @@ export class GifCompressorApp {
         bytes,
         this.priority,
         (ev: ProgressEvent) => {
-          this.busyMessage = ev.detail;
+          this.busyMessage = this.t(PROGRESS_PHASE_KEYS[ev.phase]);
           this.progressFraction = ev.fraction;
           this.updateProgressDom();
         },
@@ -162,7 +186,7 @@ export class GifCompressorApp {
       return;
     }
 
-    this.busyMessage = 'Compressing…';
+    this.busyMessage = this.t('progress.compressing');
     this.progressFraction = 0.05;
     this.render();
 
@@ -171,7 +195,7 @@ export class GifCompressorApp {
         this.targetBytes,
         this.priority,
         (ev: ProgressEvent) => {
-          this.busyMessage = ev.detail;
+          this.busyMessage = this.t(PROGRESS_PHASE_KEYS[ev.phase]);
           this.progressFraction = ev.fraction;
           this.updateProgressDom();
         },
@@ -200,7 +224,8 @@ export class GifCompressorApp {
     this.priority = next;
     this.resultCurrent = false;
     await this.engine.ensurePriorityCurve(next);
-    this.render();
+    this.updateLivePredictionDom();
+    this.syncActionFocusDom();
   }
 
   private handleDownload(): void {
@@ -262,6 +287,7 @@ export class GifCompressorApp {
 
   private buildEstimateBars(scan: GifScanInfo): readonly EstimateMetricBar[] {
     const pred = this.engine?.predictForTarget(this.targetBytes, this.priority) ?? null;
+    const unchangedText = this.t('workspace.unchanged');
 
     const sizeKeepPct = Math.max(
       0,
@@ -273,11 +299,11 @@ export class GifCompressorApp {
     const bars: EstimateMetricBar[] = [
       {
         id: 'size',
-        label: 'Size',
+        label: this.t('workspace.metric.size'),
         valueText: `${formatBytes(scan.fileBytes)} → ${formatBytes(this.targetBytes)}`,
         keepPct: sizeKeepPct,
         deltaText:
-          sizeDropPct > 0 ? `−${sizeDropPct}% (−${formatBytes(sizeDeltaBytes)})` : 'Unchanged',
+          sizeDropPct > 0 ? `−${sizeDropPct}% (−${formatBytes(sizeDeltaBytes)})` : unchangedText,
         tone: sizeDropPct > 0 ? 'saving' : 'unchanged',
       },
     ];
@@ -293,10 +319,10 @@ export class GifCompressorApp {
     const resDropPct = Math.max(0, 100 - resKeepPct);
     bars.push({
       id: 'resolution',
-      label: 'Resolution',
+      label: this.t('workspace.metric.resolution'),
       valueText: `${scan.width}×${scan.height} → ${pred.outWidth}×${pred.outHeight}`,
       keepPct: resKeepPct,
-      deltaText: resUnchanged ? 'Unchanged' : `−${resDropPct}%`,
+      deltaText: resUnchanged ? unchangedText : `−${resDropPct}%`,
       tone: resUnchanged ? 'unchanged' : 'tradeoff',
     });
 
@@ -309,10 +335,10 @@ export class GifCompressorApp {
     const fpsDropPct = Math.max(0, 100 - fpsKeepPct);
     bars.push({
       id: 'fps',
-      label: 'Frame Rate',
+      label: this.t('workspace.metric.fps'),
       valueText: `${scan.avgFps} → ${pred.outFps} fps`,
       keepPct: fpsKeepPct,
-      deltaText: fpsUnchanged ? 'Unchanged' : `−${fpsDropPct}% (−${fpsDelta.toFixed(1)} fps)`,
+      deltaText: fpsUnchanged ? unchangedText : `−${fpsDropPct}% (−${fpsDelta.toFixed(1)} fps)`,
       tone: fpsUnchanged ? 'unchanged' : 'tradeoff',
     });
 
@@ -326,10 +352,10 @@ export class GifCompressorApp {
     const colorDropPct = Math.max(0, 100 - colorKeepPct);
     bars.push({
       id: 'colors',
-      label: 'Colors',
+      label: this.t('workspace.metric.colors'),
       valueText: `${origColors} → ${outColors}`,
       keepPct: colorKeepPct,
-      deltaText: colorUnchanged ? 'Unchanged' : `−${colorDropPct}% (−${colorDelta})`,
+      deltaText: colorUnchanged ? unchangedText : `−${colorDropPct}% (−${colorDelta})`,
       tone: colorUnchanged ? 'unchanged' : 'tradeoff',
     });
 
@@ -360,7 +386,7 @@ export class GifCompressorApp {
 
     return `
       <div class="estimate-section">
-        <div class="section-heading">Estimated Output</div>
+        <div class="section-heading">${escapeHtml(this.t('workspace.estimatedOutput'))}</div>
         <div class="estimate-bars">${itemsHtml}</div>
       </div>
     `;
@@ -407,8 +433,14 @@ export class GifCompressorApp {
   }
 
   private render(): void {
+    if (this.screen === 'language') {
+      this.root.innerHTML = `<main class="shell">${renderLanguageView(this.t)}</main>`;
+      this.bindLanguageEvents();
+      return;
+    }
+
     if (this.screen === 'compatibility') {
-      this.root.innerHTML = `<main class="shell">${renderCompatibilityView(this.compatModel)}</main>`;
+      this.root.innerHTML = `<main class="shell">${renderCompatibilityView(this.compatModel, this.t)}</main>`;
       this.bindCompatibilityEvents();
       return;
     }
@@ -424,17 +456,17 @@ export class GifCompressorApp {
     const headerActions = scan
       ? `
         <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
-          Open another GIF
+          ${escapeHtml(this.t('workspace.openAnother'))}
         </button>
       `
       : '';
 
     this.root.innerHTML = `
-      <main class="page-center">
+      <main class="page-center" data-locale="${escapeHtml(this.locale)}">
         <div class="${shellClass}">
           <header class="window-bar">
             <div class="window-bar-left">
-              <h1 class="window-brand">GIF Squeeze</h1>
+              <h1 class="window-brand">${escapeHtml(this.t('app.title'))}</h1>
             </div>
             ${headerActions}
           </header>
@@ -471,10 +503,10 @@ export class GifCompressorApp {
               <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
             </svg>
           </div>
-          <h2>Drop a GIF here</h2>
-          <p>Select or drop a .gif file to set a target size.</p>
+          <h2>${escapeHtml(this.t('drop.heading'))}</h2>
+          <div class="dropzone-or" aria-hidden="true"><span>${escapeHtml(this.t('drop.or'))}</span></div>
           <button type="button" class="btn btn-primary" data-pick-btn ${disabled ? 'disabled' : ''}>
-            Choose GIF
+            ${escapeHtml(this.t('drop.choose'))}
           </button>
           ${progressHtml}
         </div>
@@ -489,11 +521,11 @@ export class GifCompressorApp {
       return `
         <div class="preview-block preview-block-single">
           <div class="preview-meta-row">
-            <span class="preview-name">Original</span>
+            <span class="preview-name">${escapeHtml(this.t('workspace.original'))}</span>
             <span class="preview-specs">${formatBytes(scan.fileBytes)} · ${scan.width}×${scan.height} · ${scan.avgFps} fps</span>
           </div>
           <div class="preview-canvas">
-            ${this.originalUrl ? `<img class="preview-img" src="${this.originalUrl}" alt="Original GIF" />` : ''}
+            ${this.originalUrl ? `<img class="preview-img" src="${this.originalUrl}" alt="${escapeHtml(this.t('workspace.altOriginal'))}" />` : ''}
           </div>
         </div>
       `;
@@ -505,28 +537,28 @@ export class GifCompressorApp {
       <div class="preview-stack">
         <div class="preview-block">
           <div class="preview-meta-row">
-            <span class="preview-name">Original</span>
+            <span class="preview-name">${escapeHtml(this.t('workspace.original'))}</span>
             <span class="preview-specs">${formatBytes(res.inputBytes)} · ${scan.width}×${scan.height} · ${scan.avgFps} fps</span>
           </div>
           <div class="preview-canvas preview-canvas-compact">
-            ${this.originalUrl ? `<img class="preview-img preview-img-compact" src="${this.originalUrl}" alt="Original GIF" />` : ''}
+            ${this.originalUrl ? `<img class="preview-img preview-img-compact" src="${this.originalUrl}" alt="${escapeHtml(this.t('workspace.altOriginal'))}" />` : ''}
           </div>
         </div>
 
         <div class="preview-block">
           <div class="preview-meta-row">
-            <span class="preview-name">Compressed</span>
+            <span class="preview-name">${escapeHtml(this.t('workspace.compressed'))}</span>
             <span class="preview-specs">${formatBytes(res.outputBytes)} · ${res.outWidth}×${res.outHeight} · ${res.outFps} fps</span>
           </div>
           <div class="preview-canvas preview-canvas-compact">
-            <img class="preview-img preview-img-compact" src="${this.outputUrl}" alt="Compressed GIF" />
+            <img class="preview-img preview-img-compact" src="${this.outputUrl}" alt="${escapeHtml(this.t('workspace.altCompressed'))}" />
           </div>
         </div>
       </div>
       <div class="preview-footer">
         <span class="size-jump">${formatBytes(res.inputBytes)} → <strong>${formatBytes(res.outputBytes)}</strong></span>
         <button type="button" class="${downloadBtnClass}" data-download-btn>
-          Download GIF
+          ${escapeHtml(this.t('workspace.download'))}
         </button>
       </div>
     `;
@@ -541,13 +573,6 @@ export class GifCompressorApp {
     const unitLabel = useMbUnit ? 'MB' : 'KB';
     const sliderPct = bytesToLogFraction(this.targetBytes, minBytes, maxBytes) * 100;
     const sliderPos = bytesToSliderPosition(this.targetBytes, minBytes, maxBytes);
-    const detents = computeSliderDetents(minBytes, maxBytes);
-    const ticksHtml = detents
-      .map(
-        (d) =>
-          `<span class="slider-tick" style="left: ${d.pct.toFixed(2)}%" aria-hidden="true"></span>`,
-      )
-      .join('');
     const estimateBarsHtml = this.renderEstimateBarsHtml(this.buildEstimateBars(scan));
 
     const progressHtml = this.busyMessage
@@ -566,7 +591,7 @@ export class GifCompressorApp {
         <section class="controls-col">
           <div class="target-block">
             <div class="target-row">
-              <span class="field-label">Target Maximum Size</span>
+              <span class="field-label">${escapeHtml(this.t('workspace.targetMaxSize'))}</span>
               <label class="size-input-group">
                 <input
                   type="number"
@@ -585,7 +610,6 @@ export class GifCompressorApp {
             <div class="slider-wrap">
               <div class="slider-track" aria-hidden="true">
                 <div class="slider-track-fill" data-slider-fill style="width: ${sliderPct.toFixed(2)}%"></div>
-                ${ticksHtml}
               </div>
               <input
                 type="range"
@@ -595,7 +619,7 @@ export class GifCompressorApp {
                 max="${SLIDER_STEPS}"
                 step="1"
                 value="${sliderPos}"
-                aria-label="Target maximum size"
+                aria-label="${escapeHtml(this.t('workspace.targetSliderAria'))}"
                 ${this.busyMessage ? 'disabled' : ''}
               />
             </div>
@@ -609,20 +633,20 @@ export class GifCompressorApp {
 
           <div class="controls-actions">
             <label class="preset-control">
-              <span class="field-label">Preset</span>
+              <span class="field-label">${escapeHtml(this.t('workspace.preset'))}</span>
               <select
                 class="preset-select"
                 data-priority-select
                 ${this.busyMessage ? 'disabled' : ''}
               >
-                <option value="auto" ${this.priority === 'auto' ? 'selected' : ''}>Balanced</option>
-                <option value="sharp" ${this.priority === 'sharp' ? 'selected' : ''}>Keep Sharpness</option>
-                <option value="smooth" ${this.priority === 'smooth' ? 'selected' : ''}>Keep Motion</option>
+                <option value="auto" ${this.priority === 'auto' ? 'selected' : ''}>${escapeHtml(this.t('workspace.preset.auto'))}</option>
+                <option value="sharp" ${this.priority === 'sharp' ? 'selected' : ''}>${escapeHtml(this.t('workspace.preset.sharp'))}</option>
+                <option value="smooth" ${this.priority === 'smooth' ? 'selected' : ''}>${escapeHtml(this.t('workspace.preset.smooth'))}</option>
               </select>
             </label>
 
             <button type="button" class="${this.resultCurrent ? 'btn' : 'btn btn-primary'}" data-compress-btn ${this.busyMessage ? 'disabled' : ''}>
-              Compress
+              ${escapeHtml(this.t('workspace.compress'))}
             </button>
           </div>
           ${progressHtml}
@@ -648,9 +672,10 @@ export class GifCompressorApp {
     };
 
     if (pickBtn && fileInput) {
-      pickBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        fileInput.click();
+      pickBtn.addEventListener('click', () => {
+        if (this.engine && !this.busyMessage) {
+          fileInput.click();
+        }
       });
     }
 
@@ -660,12 +685,7 @@ export class GifCompressorApp {
       });
     }
 
-    if (dropzone && fileInput) {
-      dropzone.addEventListener('click', () => {
-        if (this.engine && !this.busyMessage) {
-          fileInput.click();
-        }
-      });
+    if (dropzone) {
       dropzone.addEventListener('dragover', (e) => {
         e.preventDefault();
         dropzone.classList.add('dragging');
@@ -694,14 +714,17 @@ export class GifCompressorApp {
 
     if (slider && scan) {
       const { minBytes, maxBytes } = this.getSliderBounds(scan);
-      const detents = computeSliderDetents(minBytes, maxBytes);
 
-      const syncTargetToDom = (nextBytes: number): void => {
+      const syncTargetToDom = (nextBytes: number, sliderPos?: number): void => {
         this.targetBytes = this.clampTargetBytes(nextBytes);
         this.resultCurrent = false;
-        const pct = bytesToLogFraction(this.targetBytes, minBytes, maxBytes) * 100;
-        const pos = bytesToSliderPosition(this.targetBytes, minBytes, maxBytes);
-        slider.value = String(pos);
+        const pct =
+          sliderPos !== undefined
+            ? (sliderPos / SLIDER_STEPS) * 100
+            : bytesToLogFraction(this.targetBytes, minBytes, maxBytes) * 100;
+        if (sliderPos === undefined) {
+          slider.value = String(bytesToSliderPosition(this.targetBytes, minBytes, maxBytes));
+        }
         if (sliderFill) {
           sliderFill.style.width = `${pct.toFixed(2)}%`;
         }
@@ -715,37 +738,19 @@ export class GifCompressorApp {
       };
 
       slider.addEventListener('input', () => {
-        const nextBytes = sliderPositionToBytes(
-          Number(slider.value),
-          minBytes,
-          maxBytes,
-          useMbUnit,
-          detents,
-        );
-        syncTargetToDom(nextBytes);
+        const pos = Number(slider.value);
+        const nextBytes = sliderPositionToBytes(pos, minBytes, maxBytes);
+        syncTargetToDom(nextBytes, pos);
       });
 
-      slider.addEventListener('keydown', (e) => {
-        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') {
-          return;
+      sizeInput?.addEventListener('change', () => {
+        const raw = Number(sizeInput.value);
+        if (Number.isFinite(raw) && raw > 0) {
+          const bytes = useMbUnit ? raw * 1024 * 1024 : raw * 1024;
+          syncTargetToDom(bytes);
         }
-        e.preventDefault();
-        const step = getCleanStepBytes(this.targetBytes, useMbUnit);
-        const dir = e.key === 'ArrowRight' ? 1 : -1;
-        const base = Math.round(this.targetBytes / step) * step;
-        syncTargetToDom(base + dir * step);
       });
     }
-
-    sizeInput?.addEventListener('change', () => {
-      const raw = Number(sizeInput.value);
-      if (Number.isFinite(raw) && raw > 0) {
-        const bytes = useMbUnit ? raw * 1024 * 1024 : raw * 1024;
-        this.targetBytes = this.clampTargetBytes(bytes);
-        this.resultCurrent = false;
-        this.render();
-      }
-    });
 
     const prioritySelect = this.root.querySelector<HTMLSelectElement>('[data-priority-select]');
     prioritySelect?.addEventListener('change', () => {
@@ -763,6 +768,18 @@ export class GifCompressorApp {
     downloadBtn?.addEventListener('click', () => {
       this.handleDownload();
     });
+  }
+
+  private bindLanguageEvents(): void {
+    const buttons = this.root.querySelectorAll<HTMLButtonElement>('[data-select-locale]');
+    for (const btn of buttons) {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset['selectLocale'];
+        if (id && isLocaleId(id)) {
+          this.selectLocale(id);
+        }
+      });
+    }
   }
 
   private bindCompatibilityEvents(): void {

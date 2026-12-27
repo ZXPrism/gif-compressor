@@ -3,14 +3,15 @@ import { GpuGifPipeline } from './gpu-pipeline';
 import { WasmCodec } from './wasm-loader';
 import { CodecWorkerPool } from './worker-pool';
 
+export type CheckpointId = 'local-apis' | 'wasm-simd' | 'webgpu' | 'wasm-workers';
 export type CheckpointStatus = 'pending' | 'checking' | 'passed' | 'failed';
+export type CheckpointFailureCode =
+  'missing-apis' | 'no-simd' | 'no-webgpu' | 'worker-prereq' | 'worker-failed';
 
 export interface CompatibilityCheckpoint {
-  readonly id: 'local-apis' | 'wasm-simd' | 'webgpu' | 'wasm-workers';
-  readonly title: string;
-  readonly description: string;
+  readonly id: CheckpointId;
   readonly status: CheckpointStatus;
-  readonly remediation?: string;
+  readonly failureCode?: CheckpointFailureCode;
 }
 
 export interface CompatibilityViewModel {
@@ -74,74 +75,39 @@ const WASM_SIMD_PROBE = new Uint8Array([
 
 function createInitialCheckpoints(): CompatibilityCheckpoint[] {
   return [
-    {
-      id: 'local-apis',
-      title: 'Browser File Access',
-      description: 'Open GIF files from your device and save compressed results.',
-      status: 'pending',
-    },
-    {
-      id: 'wasm-simd',
-      title: 'WebAssembly',
-      description: 'Required to decode and compress GIFs in your browser.',
-      status: 'pending',
-    },
-    {
-      id: 'webgpu',
-      title: 'GPU Acceleration (WebGPU)',
-      description: 'Uses your graphics card to process frames smoothly.',
-      status: 'pending',
-    },
-    {
-      id: 'wasm-workers',
-      title: 'Background Processing',
-      description: 'Runs compression in the background without freezing the page.',
-      status: 'pending',
-    },
+    { id: 'local-apis', status: 'pending' },
+    { id: 'wasm-simd', status: 'pending' },
+    { id: 'webgpu', status: 'pending' },
+    { id: 'wasm-workers', status: 'pending' },
   ];
 }
 
 function updateCheckpoint(
   list: readonly CompatibilityCheckpoint[],
-  id: CompatibilityCheckpoint['id'],
-  patch: Partial<Omit<CompatibilityCheckpoint, 'id' | 'title' | 'description'>>,
+  id: CheckpointId,
+  patch: Partial<Omit<CompatibilityCheckpoint, 'id'>>,
 ): CompatibilityCheckpoint[] {
   return list.map((cp) => (cp.id === id ? { ...cp, ...patch } : cp));
 }
 
-function checkLocalBinaryApis(): { ok: true } | { ok: false; remediation: string } {
-  const ok =
+function checkLocalBinaryApis(): boolean {
+  return (
     typeof WebAssembly !== 'undefined' &&
     typeof Blob !== 'undefined' &&
     typeof URL !== 'undefined' &&
     typeof URL.createObjectURL === 'function' &&
     typeof File !== 'undefined' &&
     typeof File.prototype.arrayBuffer === 'function' &&
-    typeof Worker !== 'undefined';
-
-  if (!ok) {
-    return {
-      ok: false,
-      remediation:
-        'Your browser is missing required file support. Update to a current version of Chrome, Edge, Firefox, or Safari.',
-    };
-  }
-  return { ok: true };
+    typeof Worker !== 'undefined'
+  );
 }
 
-function checkWasmSimd(): { ok: true } | { ok: false; remediation: string } {
-  if (
-    typeof WebAssembly === 'undefined' ||
-    typeof WebAssembly.validate !== 'function' ||
-    !WebAssembly.validate(WASM_SIMD_PROBE)
-  ) {
-    return {
-      ok: false,
-      remediation:
-        'Your browser version is too old to run the compressor. Update to a current version of Chrome, Edge, Firefox, or Safari.',
-    };
-  }
-  return { ok: true };
+function checkWasmSimd(): boolean {
+  return (
+    typeof WebAssembly !== 'undefined' &&
+    typeof WebAssembly.validate === 'function' &&
+    WebAssembly.validate(WASM_SIMD_PROBE)
+  );
 }
 
 /**
@@ -162,22 +128,22 @@ export async function runCompatibilityCheck(
   // 1. Browser File Access
   checkpoints = updateCheckpoint(checkpoints, 'local-apis', { status: 'checking' });
   emit('checking');
-  const apiRes = checkLocalBinaryApis();
+  const apiOk = checkLocalBinaryApis();
   checkpoints = updateCheckpoint(
     checkpoints,
     'local-apis',
-    apiRes.ok ? { status: 'passed' } : { status: 'failed', remediation: apiRes.remediation },
+    apiOk ? { status: 'passed' } : { status: 'failed', failureCode: 'missing-apis' },
   );
   emit('checking');
 
   // 2. WebAssembly
   checkpoints = updateCheckpoint(checkpoints, 'wasm-simd', { status: 'checking' });
   emit('checking');
-  const simdRes = checkWasmSimd();
+  const simdOk = checkWasmSimd();
   checkpoints = updateCheckpoint(
     checkpoints,
     'wasm-simd',
-    simdRes.ok ? { status: 'passed' } : { status: 'failed', remediation: simdRes.remediation },
+    simdOk ? { status: 'passed' } : { status: 'failed', failureCode: 'no-simd' },
   );
   emit('checking');
 
@@ -195,8 +161,7 @@ export async function runCompatibilityCheck(
     } catch {
       checkpoints = updateCheckpoint(checkpoints, 'webgpu', {
         status: 'failed',
-        remediation:
-          'WebGPU is unavailable. Use a recent Chrome, Edge, or Safari browser and ensure hardware acceleration is enabled in browser settings.',
+        failureCode: 'no-webgpu',
       });
       emit('checking');
       return null;
@@ -207,10 +172,10 @@ export async function runCompatibilityCheck(
     mainCodec: WasmCodec;
     workers: CodecWorkerPool;
   } | null> => {
-    if (!apiRes.ok || !simdRes.ok) {
+    if (!apiOk || !simdOk) {
       checkpoints = updateCheckpoint(checkpoints, 'wasm-workers', {
         status: 'failed',
-        remediation: 'Requires browser file access and WebAssembly support first.',
+        failureCode: 'worker-prereq',
       });
       emit('checking');
       return null;
@@ -232,8 +197,7 @@ export async function runCompatibilityCheck(
     } catch {
       checkpoints = updateCheckpoint(checkpoints, 'wasm-workers', {
         status: 'failed',
-        remediation:
-          'Background workers are blocked or unavailable. Check browser privacy extensions or settings and try again.',
+        failureCode: 'worker-failed',
       });
       emit('checking');
       return null;

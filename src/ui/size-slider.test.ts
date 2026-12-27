@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   bytesToLogFraction,
   bytesToSliderPosition,
-  computeSliderDetents,
   SLIDER_STEPS,
   sliderPositionToBytes,
 } from './size-slider';
@@ -11,7 +10,7 @@ import {
 const MB = 1024 * 1024;
 const KB = 1024;
 
-describe('size-slider logarithmic mapping & snapping', () => {
+describe('size-slider continuous logarithmic mapping', () => {
   it('allocates proportional travel to lower target sizes on large GIFs', () => {
     const minBytes = 1.5 * MB;
     const maxBytes = 40 * MB;
@@ -25,30 +24,32 @@ describe('size-slider logarithmic mapping & snapping', () => {
     expect(frac10).toBeGreaterThan(0.5);
   });
 
-  it('snaps near detents and preserves exact endpoints', () => {
+  it('preserves exact endpoints and varies smoothly without snapping near milestones', () => {
     const minBytes = 1.2 * MB;
     const maxBytes = 39.8 * MB;
-    const detents = computeSliderDetents(minBytes, maxBytes);
 
-    expect(detents.some((d) => d.bytes === 5 * MB)).toBe(true);
-    expect(detents.some((d) => d.bytes === 10 * MB)).toBe(true);
-
-    expect(sliderPositionToBytes(0, minBytes, maxBytes, true, detents)).toBe(minBytes);
-    expect(sliderPositionToBytes(SLIDER_STEPS, minBytes, maxBytes, true, detents)).toBe(maxBytes);
+    expect(sliderPositionToBytes(0, minBytes, maxBytes)).toBe(minBytes);
+    expect(sliderPositionToBytes(SLIDER_STEPS, minBytes, maxBytes)).toBe(maxBytes);
 
     const pos10 = bytesToSliderPosition(10 * MB, minBytes, maxBytes);
-    expect(sliderPositionToBytes(pos10 + 4, minBytes, maxBytes, true, detents)).toBe(10 * MB);
-    expect(sliderPositionToBytes(pos10 - 4, minBytes, maxBytes, true, detents)).toBe(10 * MB);
+    const below = sliderPositionToBytes(pos10 - 1, minBytes, maxBytes);
+    const at = sliderPositionToBytes(pos10, minBytes, maxBytes);
+    const above = sliderPositionToBytes(pos10 + 1, minBytes, maxBytes);
+
+    expect(below).toBeLessThan(at);
+    expect(at).toBeLessThan(above);
   });
 
-  it('produces clean KB-scale increments on small GIFs', () => {
+  it('is strictly monotonic across all slider positions on small GIFs', () => {
     const minBytes = 80 * KB;
     const maxBytes = 900 * KB;
-    const detents = computeSliderDetents(minBytes, maxBytes);
 
-    const midBytes = sliderPositionToBytes(500, minBytes, maxBytes, false, detents);
-    expect(midBytes).toBeGreaterThanOrEqual(minBytes);
-    expect(midBytes).toBeLessThanOrEqual(maxBytes);
-    expect(midBytes % (5 * KB)).toBe(0);
+    let prev = sliderPositionToBytes(0, minBytes, maxBytes);
+    for (let pos = 1; pos <= SLIDER_STEPS; pos++) {
+      const next = sliderPositionToBytes(pos, minBytes, maxBytes);
+      expect(next).toBeGreaterThan(prev);
+      prev = next;
+    }
+    expect(prev).toBe(maxBytes);
   });
 });

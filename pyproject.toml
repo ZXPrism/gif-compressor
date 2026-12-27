@@ -1,6 +1,6 @@
 [project]
 name = "gif-compressor-benchmarks"
-version = "0.1.0"
+version = "1.0.0"
 description = "Portable quality and speed benchmark suite for gif-compressor"
 requires-python = ">=3.11"
 dependencies = [

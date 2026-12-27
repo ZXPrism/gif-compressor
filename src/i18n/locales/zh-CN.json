@@ -11,7 +11,6 @@
   "compat.failedSubtitleOne": "{total} 项检测中有 {failed} 项未通过，请按下方提示处理。",
   "compat.failedSubtitleMany": "{total} 项检测中有 {failed} 项未通过，请按下方提示处理。",
   "compat.progressText": "已完成 {passed} / {total}…",
-  "compat.readyNote": "已通过 {passed} / {total}",
   "compat.continue": "继续",
   "compat.status.passed": "已通过",
   "compat.status.failed": "未通过",

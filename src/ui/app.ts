@@ -396,15 +396,13 @@ export class GifCompressorApp {
           <div class="est-row est-tone-${bar.tone}" data-est-row="${bar.id}">
             <div class="est-row-head">
               <span class="est-label">${escapeHtml(bar.label)}</span>
-              <span class="est-value" data-est-value="${bar.id}">${escapeHtml(bar.valueText)}</span>
+              <span class="est-row-metrics">
+                <span class="est-value" data-est-value="${bar.id}">${escapeHtml(bar.valueText)}</span>
+                <span class="est-bar-delta" data-est-delta="${bar.id}">${escapeHtml(bar.deltaText)}</span>
+              </span>
             </div>
             <div class="est-bar-track" role="meter" aria-label="${escapeHtml(bar.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bar.keepPct}" data-est-track="${bar.id}">
-              <div class="est-bar-fills">
-                <div class="est-bar-keep" data-est-keep="${bar.id}" style="width: ${bar.keepPct}%"></div>
-              </div>
-              <div class="est-bar-overlay">
-                <span class="est-bar-delta" data-est-delta="${bar.id}">${escapeHtml(bar.deltaText)}</span>
-              </div>
+              <div class="est-bar-keep" data-est-keep="${bar.id}" style="width: ${bar.keepPct}%"></div>
             </div>
           </div>
         `,
@@ -413,12 +411,10 @@ export class GifCompressorApp {
 
     return `
       <div class="estimate-section">
-        <div class="estimate-card">
-          <div class="estimate-card-head">
-            <span class="section-heading">${escapeHtml(this.t('workspace.estimatedOutput'))}</span>
-          </div>
-          <div class="estimate-bars">${itemsHtml}</div>
+        <div class="estimate-head">
+          <span class="section-heading">${escapeHtml(this.t('workspace.estimatedOutput'))}</span>
         </div>
+        <div class="estimate-bars">${itemsHtml}</div>
       </div>
     `;
   }
@@ -582,7 +578,7 @@ export class GifCompressorApp {
     const sliderFrac = bytesToLogFraction(this.targetBytes, minBytes, maxBytes);
     const sliderPos = bytesToSliderPosition(this.targetBytes, minBytes, maxBytes);
     const estimateBarsHtml = this.renderEstimateBarsHtml(this.buildEstimateBars(scan));
-    const progressHtml = this.renderProgressHtml();
+    const progressHtml = this.renderProgressHtml('controls-progress');
 
     return `
       <div class="workbench-columns">
@@ -644,7 +640,7 @@ export class GifCompressorApp {
             </label>
 
             <div class="controls-action-buttons">
-              <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
+              <button type="button" class="btn btn-ghost" data-change-file ${this.busyMessage ? 'disabled' : ''}>
                 ${escapeHtml(this.t('workspace.openAnother'))}
               </button>
               <button type="button" class="${this.resultCurrent ? 'btn' : 'btn btn-primary'}" data-compress-btn ${this.busyMessage ? 'disabled' : ''}>

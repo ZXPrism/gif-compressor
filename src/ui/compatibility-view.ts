@@ -132,7 +132,6 @@ export function renderCompatibilityView(
   if (model.overallStatus === 'passed') {
     footerHtml = `
       <div class="compat-footer">
-        <span class="compat-ready-note">${escapeHtml(t('compat.readyNote', { passed: passedCount, total: totalCount }))}</span>
         <button type="button" class="btn btn-primary btn-lg" data-compat-continue>
           ${escapeHtml(t('compat.continue'))}
         </button>

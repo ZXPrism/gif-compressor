@@ -146,15 +146,17 @@ export function renderCompatibilityView(
 
   return `
     <section class="compat-shell" aria-label="${escapeHtml(t('compat.ariaLabel'))}">
-      <div class="compat-card ${stateClass}">
+      <div class="compat-stage ${stateClass}">
         <header class="compat-header">
           <h1 class="compat-title">${escapeHtml(heading)}</h1>
           <p class="compat-subtitle">${escapeHtml(subtitle)}</p>
         </header>
 
-        <ul class="compat-list">
-          ${rowsHtml}
-        </ul>
+        <div class="compat-card ${stateClass}">
+          <ul class="compat-list">
+            ${rowsHtml}
+          </ul>
+        </div>
 
         ${footerHtml}
       </div>

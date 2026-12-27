@@ -28,13 +28,15 @@ export function renderLanguageView(t: Translator): string {
 
   return `
     <section class="compat-shell" aria-label="${escapeHtml(t('lang.ariaLabel'))}">
-      <div class="lang-card">
+      <div class="lang-stage">
         <header class="lang-header">
           <h1 class="lang-title">${escapeHtml(t('lang.heading'))}</h1>
         </header>
-        <ul class="lang-list">
-          ${optionsHtml}
-        </ul>
+        <div class="lang-card">
+          <ul class="lang-list">
+            ${optionsHtml}
+          </ul>
+        </div>
       </div>
     </section>
   `;

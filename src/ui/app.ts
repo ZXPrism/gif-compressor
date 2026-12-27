@@ -259,14 +259,41 @@ export class GifCompressorApp {
   }
 
   private updateProgressDom(): void {
+    const pct = Math.max(0, Math.min(100, Math.round(this.progressFraction * 100)));
     const fill = this.root.querySelector<HTMLElement>('[data-progress-fill]');
     const label = this.root.querySelector<HTMLElement>('[data-progress-label]');
+    const pctEl = this.root.querySelector<HTMLElement>('[data-progress-pct]');
     if (fill) {
-      fill.style.width = `${Math.round(this.progressFraction * 100)}%`;
+      fill.style.width = `${pct}%`;
     }
     if (label && this.busyMessage) {
       label.textContent = this.busyMessage;
     }
+    if (pctEl) {
+      pctEl.textContent = `${pct}%`;
+    }
+  }
+
+  private renderProgressHtml(extraClass = ''): string {
+    if (!this.busyMessage) {
+      return '';
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(this.progressFraction * 100)));
+    const cls = extraClass ? `progress-wrap ${extraClass}` : 'progress-wrap';
+    return `
+      <div class="${cls}" role="status" aria-live="polite">
+        <div class="progress-head">
+          <span class="progress-status">
+            <span class="progress-spinner" aria-hidden="true"></span>
+            <span class="progress-label" data-progress-label>${escapeHtml(this.busyMessage)}</span>
+          </span>
+          <span class="progress-pct" data-progress-pct>${pct}%</span>
+        </div>
+        <div class="progress-bar">
+          <div class="progress-fill" data-progress-fill style="width: ${pct}%"></div>
+        </div>
+      </div>
+    `;
   }
 
   private getOriginalColorCount(scan: GifScanInfo): number {
@@ -386,8 +413,12 @@ export class GifCompressorApp {
 
     return `
       <div class="estimate-section">
-        <div class="section-heading">${escapeHtml(this.t('workspace.estimatedOutput'))}</div>
-        <div class="estimate-bars">${itemsHtml}</div>
+        <div class="estimate-card">
+          <div class="estimate-card-head">
+            <span class="section-heading">${escapeHtml(this.t('workspace.estimatedOutput'))}</span>
+          </div>
+          <div class="estimate-bars">${itemsHtml}</div>
+        </div>
       </div>
     `;
   }
@@ -453,23 +484,9 @@ export class GifCompressorApp {
     const shellClass = scan ? 'workbench workbench-loaded' : 'workbench workbench-empty';
     const bodyHtml = scan ? this.renderWorkbenchBody(scan) : this.renderDropzone();
 
-    const headerActions = scan
-      ? `
-        <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
-          ${escapeHtml(this.t('workspace.openAnother'))}
-        </button>
-      `
-      : '';
-
     this.root.innerHTML = `
       <main class="page-center" data-locale="${escapeHtml(this.locale)}">
         <div class="${shellClass}">
-          <header class="window-bar">
-            <div class="window-bar-left">
-              <h1 class="window-brand">${escapeHtml(this.t('app.title'))}</h1>
-            </div>
-            ${headerActions}
-          </header>
           ${errorHtml}
           ${bodyHtml}
         </div>
@@ -481,16 +498,7 @@ export class GifCompressorApp {
 
   private renderDropzone(): string {
     const disabled = !this.engine || this.busyMessage !== null;
-    const progressHtml = this.busyMessage
-      ? `
-        <div class="progress-wrap dropzone-progress">
-          <div class="progress-bar">
-            <div class="progress-fill" data-progress-fill style="width: ${Math.round(this.progressFraction * 100)}%"></div>
-          </div>
-          <div class="progress-label" data-progress-label>${escapeHtml(this.busyMessage)}</div>
-        </div>
-      `
-      : '';
+    const progressHtml = this.renderProgressHtml('dropzone-progress');
 
     return `
       <section class="drop-stage">
@@ -545,7 +553,7 @@ export class GifCompressorApp {
           </div>
         </div>
 
-        <div class="preview-block">
+        <div class="preview-block preview-block-output">
           <div class="preview-meta-row">
             <span class="preview-name">${escapeHtml(this.t('workspace.compressed'))}</span>
             <span class="preview-specs">${formatBytes(res.outputBytes)} · ${res.outWidth}×${res.outHeight} · ${res.outFps} fps</span>
@@ -571,20 +579,10 @@ export class GifCompressorApp {
       ? (this.targetBytes / (1024 * 1024)).toFixed(2)
       : Math.round(this.targetBytes / 1024).toString();
     const unitLabel = useMbUnit ? 'MB' : 'KB';
-    const sliderPct = bytesToLogFraction(this.targetBytes, minBytes, maxBytes) * 100;
+    const sliderFrac = bytesToLogFraction(this.targetBytes, minBytes, maxBytes);
     const sliderPos = bytesToSliderPosition(this.targetBytes, minBytes, maxBytes);
     const estimateBarsHtml = this.renderEstimateBarsHtml(this.buildEstimateBars(scan));
-
-    const progressHtml = this.busyMessage
-      ? `
-        <div class="progress-wrap">
-          <div class="progress-bar">
-            <div class="progress-fill" data-progress-fill style="width: ${Math.round(this.progressFraction * 100)}%"></div>
-          </div>
-          <div class="progress-label" data-progress-label>${escapeHtml(this.busyMessage)}</div>
-        </div>
-      `
-      : '';
+    const progressHtml = this.renderProgressHtml();
 
     return `
       <div class="workbench-columns">
@@ -609,7 +607,7 @@ export class GifCompressorApp {
 
             <div class="slider-wrap">
               <div class="slider-track" aria-hidden="true">
-                <div class="slider-track-fill" data-slider-fill style="width: ${sliderPct.toFixed(2)}%"></div>
+                <div class="slider-track-fill" data-slider-fill style="--slider-frac: ${sliderFrac.toFixed(6)}"></div>
               </div>
               <input
                 type="range"
@@ -645,9 +643,14 @@ export class GifCompressorApp {
               </select>
             </label>
 
-            <button type="button" class="${this.resultCurrent ? 'btn' : 'btn btn-primary'}" data-compress-btn ${this.busyMessage ? 'disabled' : ''}>
-              ${escapeHtml(this.t('workspace.compress'))}
-            </button>
+            <div class="controls-action-buttons">
+              <button type="button" class="btn" data-change-file ${this.busyMessage ? 'disabled' : ''}>
+                ${escapeHtml(this.t('workspace.openAnother'))}
+              </button>
+              <button type="button" class="${this.resultCurrent ? 'btn' : 'btn btn-primary'}" data-compress-btn ${this.busyMessage ? 'disabled' : ''}>
+                ${escapeHtml(this.t('workspace.compress'))}
+              </button>
+            </div>
           </div>
           ${progressHtml}
         </section>
@@ -718,15 +721,15 @@ export class GifCompressorApp {
       const syncTargetToDom = (nextBytes: number, sliderPos?: number): void => {
         this.targetBytes = this.clampTargetBytes(nextBytes);
         this.resultCurrent = false;
-        const pct =
+        const frac =
           sliderPos !== undefined
-            ? (sliderPos / SLIDER_STEPS) * 100
-            : bytesToLogFraction(this.targetBytes, minBytes, maxBytes) * 100;
+            ? sliderPos / SLIDER_STEPS
+            : bytesToLogFraction(this.targetBytes, minBytes, maxBytes);
         if (sliderPos === undefined) {
           slider.value = String(bytesToSliderPosition(this.targetBytes, minBytes, maxBytes));
         }
         if (sliderFill) {
-          sliderFill.style.width = `${pct.toFixed(2)}%`;
+          sliderFill.style.setProperty('--slider-frac', frac.toFixed(6));
         }
         if (sizeInput) {
           sizeInput.value = useMbUnit

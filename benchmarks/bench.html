@@ -2,6 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" href="data:," />
     <title>GIF Squeeze Engine Benchmark Runner</title>
   </head>
   <body>
@@ -10,6 +11,101 @@
 
       const params = new URLSearchParams(window.location.search);
       const apiBase = params.get('api');
+      const onlyCaseId = params.get('case');
+
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      function readJsHeapBytes() {
+        const mem = performance && 'memory' in performance ? performance.memory : null;
+        return mem && typeof mem.usedJSHeapSize === 'number' ? mem.usedJSHeapSize : null;
+      }
+
+      // Transparent WebGPU buffer allocator instrumentation (benchmark-only, zero src/ coupling)
+      const vram = {
+        liveBytes: 0,
+        peakBytes: 0,
+        liveDeviceBytes: 0,
+        peakDeviceBytes: 0,
+        liveStagingBytes: 0,
+        peakStagingBytes: 0,
+        totalAllocBytes: 0,
+        allocCount: 0,
+        leakedOnDisposeBytes: 0,
+        liveBuffers: new Map(),
+      };
+
+      function resetVramCaseCounters() {
+        vram.peakBytes = vram.liveBytes;
+        vram.peakDeviceBytes = vram.liveDeviceBytes;
+        vram.peakStagingBytes = vram.liveStagingBytes;
+        vram.totalAllocBytes = 0;
+        vram.allocCount = 0;
+        vram.leakedOnDisposeBytes = 0;
+      }
+
+      function installWebGpuVramTracker() {
+        if (typeof GPUDevice === 'undefined' || typeof GPUBuffer === 'undefined') {
+          return;
+        }
+        const origCreateBuffer = GPUDevice.prototype.createBuffer;
+        const origBufDestroy = GPUBuffer.prototype.destroy;
+        const origDevDestroy = GPUDevice.prototype.destroy;
+
+        GPUDevice.prototype.createBuffer = function patchedCreateBuffer(desc) {
+          const buf = origCreateBuffer.call(this, desc);
+          const size = Math.max(0, Number(desc?.size ?? 0));
+          const usage = Number(desc?.usage ?? 0);
+          const isStaging = (usage & GPUBufferUsage.MAP_READ) !== 0;
+
+          vram.liveBuffers.set(buf, { size, isStaging, device: this });
+          vram.liveBytes += size;
+          if (vram.liveBytes > vram.peakBytes) vram.peakBytes = vram.liveBytes;
+          if (isStaging) {
+            vram.liveStagingBytes += size;
+            if (vram.liveStagingBytes > vram.peakStagingBytes) {
+              vram.peakStagingBytes = vram.liveStagingBytes;
+            }
+          } else {
+            vram.liveDeviceBytes += size;
+            if (vram.liveDeviceBytes > vram.peakDeviceBytes) {
+              vram.peakDeviceBytes = vram.liveDeviceBytes;
+            }
+          }
+          vram.totalAllocBytes += size;
+          vram.allocCount += 1;
+          return buf;
+        };
+
+        GPUBuffer.prototype.destroy = function patchedBufDestroy() {
+          const rec = vram.liveBuffers.get(this);
+          if (rec) {
+            vram.liveBuffers.delete(this);
+            vram.liveBytes = Math.max(0, vram.liveBytes - rec.size);
+            if (rec.isStaging) {
+              vram.liveStagingBytes = Math.max(0, vram.liveStagingBytes - rec.size);
+            } else {
+              vram.liveDeviceBytes = Math.max(0, vram.liveDeviceBytes - rec.size);
+            }
+          }
+          return origBufDestroy.call(this);
+        };
+
+        GPUDevice.prototype.destroy = function patchedDevDestroy() {
+          for (const [buf, rec] of Array.from(vram.liveBuffers.entries())) {
+            if (rec.device === this) {
+              vram.leakedOnDisposeBytes += rec.size;
+              vram.liveBuffers.delete(buf);
+              vram.liveBytes = Math.max(0, vram.liveBytes - rec.size);
+              if (rec.isStaging) {
+                vram.liveStagingBytes = Math.max(0, vram.liveStagingBytes - rec.size);
+              } else {
+                vram.liveDeviceBytes = Math.max(0, vram.liveDeviceBytes - rec.size);
+              }
+            }
+          }
+          return origDevDestroy.call(this);
+        };
+      }
 
       async function postJson(path, payload) {
         await fetch(apiBase + path, {
@@ -20,6 +116,8 @@
       }
 
       async function run() {
+        installWebGpuVramTracker();
+
         const errors = [];
         window.addEventListener('error', (e) => errors.push('error: ' + e.message));
         window.addEventListener('unhandledrejection', (e) =>
@@ -28,29 +126,71 @@
 
         try {
           const casesResp = await fetch(apiBase + '/cases');
-          const cases = await casesResp.json();
+          const allCases = await casesResp.json();
+          const cases = onlyCaseId
+            ? allCases.filter((item) => item.case_id === onlyCaseId)
+            : allCases;
 
-          const engine = await GifCompressorEngine.create('/codec.wasm');
-          const init = {
-            ready: true,
-            pill: `WebGPU · ${engine.workerCount} WASM workers`,
-            gpu: engine.gpuSummary.label,
-            err: null,
-          };
-
+          let init = null;
           const results = [];
+
           for (const c of cases) {
+            if (typeof globalThis.gc === 'function') {
+              globalThis.gc();
+              await sleep(60);
+            }
+
+            resetVramCaseCounters();
+            let jsHeapPeak = readJsHeapBytes();
+            const trackHeap = () => {
+              const cur = readJsHeapBytes();
+              if (cur !== null && (jsHeapPeak === null || cur > jsHeapPeak)) {
+                jsHeapPeak = cur;
+              }
+            };
+
+            await postJson('/case-start/' + encodeURIComponent(c.case_id), {});
+
             const fixtureResp = await fetch(apiBase + '/fixture/' + encodeURIComponent(c.fixture));
             const rawBuf = await fixtureResp.arrayBuffer();
             const rawBytes = new Uint8Array(rawBuf);
+            trackHeap();
 
-            await engine.loadAndProbe(rawBytes, c.priority);
+            const engine = await GifCompressorEngine.create('/codec.wasm');
+            if (!init) {
+              init = {
+                ready: true,
+                pill: `WebGPU · ${engine.workerCount} WASM workers`,
+                gpu: engine.gpuSummary.label,
+                err: null,
+              };
+            }
+            trackHeap();
+
+            const { probe } = await engine.loadAndProbe(rawBytes, c.priority);
+            trackHeap();
+
             const res = await engine.compressToTarget(c.target_bytes, c.priority);
+            trackHeap();
+
+            const vramEndBeforeDispose = vram.liveBytes;
+            const vramPeak = vram.peakBytes;
+            const vramDevicePeak = vram.peakDeviceBytes;
+            const vramStagingPeak = vram.peakStagingBytes;
+            const vramTotalAlloc = vram.totalAllocBytes;
+            const vramAllocCount = vram.allocCount;
+
+            const outputBytesCopy = res.bytes;
+            engine.dispose();
+            const vramLeakedOnDispose = vram.leakedOnDisposeBytes;
+            const vramPostDisposeLive = vram.liveBytes;
+
+            await postJson('/case-end/' + encodeURIComponent(c.case_id), {});
 
             await fetch(apiBase + '/upload/' + encodeURIComponent(c.case_id), {
               method: 'POST',
               headers: { 'content-type': 'application/octet-stream' },
-              body: res.bytes,
+              body: outputBytesCopy,
             });
 
             const t = res.timings;
@@ -58,10 +198,26 @@
               case_id: c.case_id,
               fixture: c.fixture,
               priority: c.priority,
+              category: c.category ?? 'standard',
               input_bytes: res.inputBytes,
               target_bytes: res.targetBytes,
               output_bytes: res.outputBytes,
               wall_ms: Math.round(t.totalMs),
+              load_probe_ms: Math.round(
+                probe.scanMs + probe.decodeMs + probe.paletteMs + probe.probeMs,
+              ),
+              cached_subrects: probe.cachedSubrects,
+              resources_browser: {
+                vram_buf_peak_bytes: vramPeak,
+                vram_buf_device_peak_bytes: vramDevicePeak,
+                vram_buf_staging_peak_bytes: vramStagingPeak,
+                vram_buf_end_bytes: vramEndBeforeDispose,
+                vram_buf_total_alloc_bytes: vramTotalAlloc,
+                vram_buf_alloc_count: vramAllocCount,
+                vram_buf_leaked_on_dispose_bytes: vramLeakedOnDispose,
+                vram_buf_post_dispose_bytes: vramPostDisposeLive,
+                js_heap_peak_bytes: jsHeapPeak,
+              },
               timings: {
                 Scan: `${Math.round(t.scanMs)} ms`,
                 'Parallel Decode': `${Math.round(t.decodeMs)} ms`,
@@ -75,7 +231,6 @@
             });
           }
 
-          engine.dispose();
           await postJson('/done', { ok: errors.length === 0, init, results, errors });
         } catch (err) {
           await postJson('/done', {

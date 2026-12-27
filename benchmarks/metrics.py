@@ -154,29 +154,41 @@ def _compute_ffmpeg_ssim_psnr(
     return ssim_mean, ssim_min, psnr_db
 
 
-def _decode_gif_frames(path: Path) -> tuple[list[Image.Image], list[float]]:
-    frames: list[Image.Image] = []
-    end_times_ms: list[float] = []
+def _sample_gif_at_timestamps(
+    path: Path,
+    query_times_ms: list[float],
+    resize_to: tuple[int, int] | None = None,
+) -> list[np.ndarray]:
+    """Stream-seek a GIF and convert only frames needed at `query_times_ms` (half-res stride)."""
+    out: list[np.ndarray] = []
+    q_idx = 0
     t_ms = 0.0
+    last_arr: np.ndarray | None = None
+
     with Image.open(path) as img:
         n_frames = getattr(img, "n_frames", 1)
         for idx in range(n_frames):
             img.seek(idx)
             t_ms += _effective_delay_ms(img.info.get("duration", 100))
-            frames.append(img.convert("RGB"))
-            end_times_ms.append(t_ms)
-    return frames, end_times_ms
+            need_frame = q_idx < len(query_times_ms) and query_times_ms[q_idx] < t_ms
+            if not need_frame and idx != n_frames - 1:
+                continue
 
+            rgb = img.convert("RGB")
+            if resize_to is not None and rgb.size != resize_to:
+                rgb = rgb.resize(resize_to, Image.Resampling.LANCZOS)
+            arr = np.asarray(rgb, dtype=np.uint8)[::2, ::2, :].copy()
+            last_arr = arr
 
-def _frame_at_time(
-    frames: list[Image.Image],
-    end_times_ms: list[float],
-    query_ms: float,
-) -> Image.Image:
-    for frame, end_t in zip(frames, end_times_ms, strict=True):
-        if query_ms < end_t:
-            return frame
-    return frames[-1]
+            while q_idx < len(query_times_ms) and query_times_ms[q_idx] < t_ms:
+                out.append(arr)
+                q_idx += 1
+
+    while q_idx < len(query_times_ms) and last_arr is not None:
+        out.append(last_arr)
+        q_idx += 1
+
+    return out
 
 
 def _rgb_to_oklab_batch(rgb_u8: np.ndarray) -> np.ndarray:
@@ -201,24 +213,28 @@ def _rgb_to_oklab_batch(rgb_u8: np.ndarray) -> np.ndarray:
 
 
 def _compute_oklab_de(orig_path: Path, comp_path: Path) -> tuple[float, float]:
-    orig_frames, orig_ends = _decode_gif_frames(orig_path)
-    comp_frames, comp_ends = _decode_gif_frames(comp_path)
-    orig_size = orig_frames[0].size
+    # First lightweight pass: read frame durations & dimensions without expanding all frames to RGB
+    with Image.open(orig_path) as img:
+        orig_size = img.size
+        n_orig = getattr(img, "n_frames", 1)
+        orig_ends: list[float] = []
+        t_ms = 0.0
+        for idx in range(n_orig):
+            img.seek(idx)
+            t_ms += _effective_delay_ms(img.info.get("duration", 100))
+            orig_ends.append(t_ms)
 
-    n_orig = len(orig_frames)
     step = max(1, n_orig // 40)
-    de_chunks: list[np.ndarray] = []
-
+    sample_times: list[float] = []
     for idx in range(0, n_orig, step):
         prev_end = orig_ends[idx - 1] if idx > 0 else 0.0
-        mid_t = 0.5 * (prev_end + orig_ends[idx])
+        sample_times.append(0.5 * (prev_end + orig_ends[idx]))
 
-        ref_arr = np.asarray(orig_frames[idx], dtype=np.uint8)[::2, ::2, :]
-        dist_img = _frame_at_time(comp_frames, comp_ends, mid_t)
-        if dist_img.size != orig_size:
-            dist_img = dist_img.resize(orig_size, Image.Resampling.LANCZOS)
-        dist_arr = np.asarray(dist_img, dtype=np.uint8)[::2, ::2, :]
+    ref_samples = _sample_gif_at_timestamps(orig_path, sample_times)
+    dist_samples = _sample_gif_at_timestamps(comp_path, sample_times, resize_to=orig_size)
 
+    de_chunks: list[np.ndarray] = []
+    for ref_arr, dist_arr in zip(ref_samples, dist_samples, strict=True):
         lab_diff = _rgb_to_oklab_batch(ref_arr) - _rgb_to_oklab_batch(dist_arr)
         de_chunks.append(np.sqrt(np.sum(lab_diff * lab_diff, axis=-1)).ravel())
 

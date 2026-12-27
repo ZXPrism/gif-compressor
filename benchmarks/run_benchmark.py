@@ -91,6 +91,20 @@ frame.addEventListener('load', async () => {{
   try {{
     let init = null;
     for (let i = 0; i < 200; i++) {{
+      // Click through startup compatibility check gate once all checks pass
+      const continueBtn = doc.querySelector('[data-compat-continue]');
+      if (continueBtn) {{
+        continueBtn.click();
+        await sleep(50);
+      }}
+      const failedCompat = doc.querySelector('.compat-card.is-failed');
+      if (failedCompat) {{
+        const unmet = Array.from(doc.querySelectorAll('.compat-item-failed')).map((el) =>
+          el.textContent?.replace(/\\s+/g, ' ').trim(),
+        );
+        init = {{ ready: false, pill: 'Compatibility failed', gpu: '', err: unmet.join(' | ') }};
+        break;
+      }}
       const dot = doc.querySelector('.dot');
       if (dot?.classList.contains('ready') || dot?.classList.contains('error')) {{
         init = {{

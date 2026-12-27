@@ -196,6 +196,14 @@ export class GifCompressorEngine {
     this.workerCount = workers.concurrency;
   }
 
+  public static fromComponents(
+    mainCodec: WasmCodec,
+    workers: CodecWorkerPool,
+    gpu: GpuGifPipeline,
+  ): GifCompressorEngine {
+    return new GifCompressorEngine(mainCodec, workers, gpu);
+  }
+
   public static async create(wasmUrl = './codec.wasm'): Promise<GifCompressorEngine> {
     const [wasmResp, gpu] = await Promise.all([fetch(wasmUrl), GpuGifPipeline.create()]);
     if (!wasmResp.ok) {

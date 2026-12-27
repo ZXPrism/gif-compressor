@@ -1,5 +1,7 @@
-import { GifCompressorEngine, type ProgressEvent } from '../engine/compressor';
+import { type CompatibilityViewModel, runCompatibilityCheck } from '../engine/compatibility';
+import type { GifCompressorEngine, ProgressEvent } from '../engine/compressor';
 import type { CompressionResult, GifScanInfo, ProbeReport, QualityPriority } from '../types/gif';
+import { renderCompatibilityView } from './compatibility-view';
 import { generateSyntheticGif, SYNTHETIC_PRESETS } from './synthetic-gif';
 
 interface PresetTarget {
@@ -44,6 +46,11 @@ function escapeHtml(text: string): string {
 
 export class GifCompressorApp {
   private readonly root: HTMLElement;
+  private screen: 'compatibility' | 'workspace' = 'compatibility';
+  private compatModel: CompatibilityViewModel = {
+    overallStatus: 'checking',
+    checkpoints: [],
+  };
   private engine: GifCompressorEngine | null = null;
   private engineError: string | null = null;
 
@@ -63,16 +70,27 @@ export class GifCompressorApp {
   public constructor(root: HTMLElement) {
     this.root = root;
     this.render();
-    void this.bootEngine();
+    void this.runStartupCheck();
   }
 
-  private async bootEngine(): Promise<void> {
-    try {
-      this.engine = await GifCompressorEngine.create('./codec.wasm');
-      this.engineError = null;
-    } catch (err: unknown) {
-      this.engineError = err instanceof Error ? err.message : String(err);
-    }
+  private async runStartupCheck(): Promise<void> {
+    this.engine?.dispose();
+    this.engine = null;
+    this.engineError = null;
+    this.screen = 'compatibility';
+
+    const result = await runCompatibilityCheck('./codec.wasm', (model) => {
+      this.compatModel = model;
+      if (this.screen === 'compatibility') {
+        this.render();
+      }
+    });
+
+    this.compatModel = {
+      overallStatus: result.overallStatus,
+      checkpoints: result.checkpoints,
+    };
+    this.engine = result.engine;
     this.render();
   }
 
@@ -262,6 +280,12 @@ export class GifCompressorApp {
   }
 
   private render(): void {
+    if (this.screen === 'compatibility') {
+      this.root.innerHTML = `<main class="shell">${renderCompatibilityView(this.compatModel)}</main>`;
+      this.bindCompatibilityEvents();
+      return;
+    }
+
     const runtimeDot = this.engine ? 'ready' : this.engineError ? 'error' : '';
     const runtimeText = this.engine
       ? `WebGPU · ${this.engine.workerCount} WASM workers`
@@ -280,7 +304,6 @@ export class GifCompressorApp {
         <header class="topbar">
           <div class="brand">
             <h1>GIF Squeeze</h1>
-            <span class="tagline">Target-size local GIF compressor</span>
           </div>
           <div class="runtime-pill" title="${escapeHtml(this.engine?.gpuSummary.label ?? '')}">
             <span class="dot ${runtimeDot}"></span>
@@ -312,7 +335,7 @@ export class GifCompressorApp {
       <section class="dropzone" data-dropzone>
         <input type="file" accept="image/gif,.gif" class="hidden" data-file-input />
         <h2>Drop a GIF here</h2>
-        <p>100% local in your browser — no upload, target size first.</p>
+        <p>Select or drop a .gif file to set a target size.</p>
         <div class="dropzone-actions">
           <button type="button" class="btn btn-primary" data-pick-btn ${disabled ? 'disabled' : ''}>
             Choose GIF
@@ -622,6 +645,16 @@ export class GifCompressorApp {
     const downloadBtn = this.root.querySelector<HTMLButtonElement>('[data-download-btn]');
     downloadBtn?.addEventListener('click', () => {
       this.handleDownload();
+    });
+  }
+
+  private bindCompatibilityEvents(): void {
+    const continueBtn = this.root.querySelector<HTMLButtonElement>('[data-compat-continue]');
+    continueBtn?.addEventListener('click', () => {
+      if (this.compatModel.overallStatus === 'passed' && this.engine) {
+        this.screen = 'workspace';
+        this.render();
+      }
     });
   }
 }

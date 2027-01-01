@@ -1,31 +1,14 @@
-import { type CompatibilityViewModel, runCompatibilityCheck } from '../engine/compatibility';
+import { runCompatibilityCheck, type CompatibilityViewModel } from '../engine/compatibility';
 import type { GifCompressorEngine, ProgressEvent } from '../engine/compressor';
-import {
-  createTranslator,
-  isLocaleId,
-  type LocaleId,
-  type MessageKey,
-  type Translator,
-} from '../i18n';
+import { createTranslator, isLocaleId, type LocaleId, type MessageKey } from '../i18n';
 import type { CompressionResult, GifScanInfo, ProbeReport, QualityPriority } from '../types/gif';
 import { renderCompatibilityView } from './compatibility-view';
+import { icon, logo } from './graphics';
 import { renderLanguageView } from './language-view';
-import {
-  bytesToLogFraction,
-  bytesToSliderPosition,
-  SLIDER_STEPS,
-  sliderPositionToBytes,
-} from './size-slider';
+import { bytesToSliderPosition, SLIDER_STEPS, sliderPositionToBytes } from './size-slider';
+import { formatBytes, KB, MB, metricValues, modes, renderBench, renderImport } from './workbench';
 
-interface EstimateMetricBar {
-  readonly id: 'size' | 'resolution' | 'fps' | 'colors';
-  readonly label: string;
-  readonly valueText: string;
-  readonly keepPct: number;
-  readonly tone: 'saving' | 'tradeoff' | 'unchanged';
-}
-
-const PROGRESS_PHASE_KEYS: Readonly<Record<ProgressEvent['phase'], MessageKey>> = {
+const phases: Record<ProgressEvent['phase'], MessageKey> = {
   scan: 'progress.scan',
   decode: 'progress.decode',
   probe: 'progress.probe',
@@ -34,741 +17,556 @@ const PROGRESS_PHASE_KEYS: Readonly<Record<ProgressEvent['phase'], MessageKey>> 
   mux: 'progress.mux',
 };
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+function initialLocale(): LocaleId {
+  try {
+    const saved = localStorage.getItem('gif-language');
+    if (saved && isLocaleId(saved)) return saved;
+  } catch {
+    /* Preferences can be disabled. */
   }
-  if (bytes >= 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${bytes} B`;
+  return navigator.language.startsWith('zh') ? 'zh-CN' : 'en';
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+function savePreference(name: string, value: string): void {
+  try {
+    localStorage.setItem(name, value);
+  } catch {
+    /* Private browsing. */
+  }
+}
+
+interface Output {
+  result: CompressionResult;
+  url: string;
+  target: number;
+  priority: QualityPriority;
+}
+
+interface Session {
+  file: File;
+  url: string;
+  scan: GifScanInfo;
+  min: number;
+  max: number;
+  target: number;
+  unit: number;
+  output?: Output;
 }
 
 export class GifCompressorApp {
-  private readonly root: HTMLElement;
-  private screen: 'language' | 'compatibility' | 'workspace' = 'language';
-  private locale: LocaleId = 'zh-CN';
-  private t: Translator = createTranslator('zh-CN');
-  private compatModel: CompatibilityViewModel = {
-    overallStatus: 'checking',
-    checkpoints: [],
-  };
+  private locale = initialLocale();
+  private t = createTranslator(this.locale);
+  private compatibility: CompatibilityViewModel = { overallStatus: 'checking', checkpoints: [] };
   private engine: GifCompressorEngine | null = null;
-  private engineError: string | null = null;
-
-  private fileName = '';
-  private originalUrl: string | null = null;
-  private outputUrl: string | null = null;
-
-  private scan: GifScanInfo | null = null;
-  private probe: ProbeReport | null = null;
-  private result: CompressionResult | null = null;
-
-  private targetBytes = 5 * 1024 * 1024;
+  private startup: Promise<void>;
+  private session: Session | null = null;
   private priority: QualityPriority = 'auto';
-  private resultCurrent = false;
-  private busyMessage: string | null = null;
-  private progressFraction = 0;
+  private busy: 'load' | 'probe' | 'compress' | null = null;
+  private showOutput = false;
+  private progress = 0;
+  private dragDepth = 0;
+  private readonly reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
-  public constructor(root: HTMLElement) {
-    this.root = root;
+  public constructor(private readonly root: HTMLElement) {
+    try {
+      document.documentElement.dataset['theme'] = localStorage.getItem('gif-theme') ?? 'light';
+    } catch {
+      document.documentElement.dataset['theme'] = 'light';
+    }
     this.render();
+    this.listen();
+    this.startup = this.start();
   }
 
-  private selectLocale(locale: LocaleId): void {
-    this.locale = locale;
-    this.t = createTranslator(locale);
-    document.documentElement.lang = locale;
-    document.title = this.t('app.title');
-    void this.runStartupCheck();
+  private find<T extends HTMLElement = HTMLElement>(selector: string, type?: new () => T): T {
+    const el = this.root.querySelector<T>(selector);
+    if (!el || (type && !(el instanceof type))) throw new Error(`Missing element ${selector}`);
+    return el;
   }
 
-  private async runStartupCheck(): Promise<void> {
-    this.engine?.dispose();
-    this.engine = null;
-    this.engineError = null;
-    this.screen = 'compatibility';
-
+  private async start(): Promise<void> {
+    const retrying = this.compatibility.overallStatus === 'failed';
     const result = await runCompatibilityCheck('./codec.wasm', (model) => {
-      this.compatModel = model;
-      if (this.screen === 'compatibility') {
-        this.render();
-      }
+      this.compatibility = model;
     });
-
-    this.compatModel = {
-      overallStatus: result.overallStatus,
-      checkpoints: result.checkpoints,
-    };
     this.engine = result.engine;
-    this.render();
-  }
-
-  private async loadGifBytes(fileName: string, bytes: Uint8Array): Promise<void> {
-    if (!this.engine) {
-      return;
-    }
-
-    if (this.originalUrl) {
-      URL.revokeObjectURL(this.originalUrl);
-    }
-    if (this.outputUrl) {
-      URL.revokeObjectURL(this.outputUrl);
-      this.outputUrl = null;
-    }
-
-    this.fileName = fileName;
-    this.originalUrl = URL.createObjectURL(
-      new Blob(
-        [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
-        {
-          type: 'image/gif',
-        },
-      ),
-    );
-    this.result = null;
-    this.resultCurrent = false;
-    this.busyMessage = this.t('progress.analyzing');
-    this.progressFraction = 0.08;
-    this.render();
-
-    try {
-      const { scan, probe } = await this.engine.loadAndProbe(
-        bytes,
-        this.priority,
-        (ev: ProgressEvent) => {
-          this.busyMessage = this.t(PROGRESS_PHASE_KEYS[ev.phase]);
-          this.progressFraction = ev.fraction;
-          this.updateProgressDom();
-        },
-      );
-      this.scan = scan;
-      this.probe = probe;
-      // Default target: 10MB if input > 12MB, else 50% of input (clamped to achievable floor)
-      const defaultTarget =
-        scan.fileBytes > 12 * 1024 * 1024 ? 10 * 1024 * 1024 : Math.round(scan.fileBytes * 0.5);
-      this.targetBytes = this.clampTargetBytes(defaultTarget);
-      this.busyMessage = null;
-      this.engineError = null;
-    } catch (err: unknown) {
-      this.busyMessage = null;
-      this.engineError = err instanceof Error ? err.message : String(err);
-      this.scan = null;
-      this.probe = null;
-    }
-
-    this.render();
-  }
-
-  private clampTargetBytes(desired: number): number {
-    if (!this.scan) {
-      return Math.max(10_240, desired);
-    }
-    const maxAllowed = Math.max(10_240, Math.round(this.scan.fileBytes * 0.98));
-    const minFloor = Math.max(
-      10_240,
-      Math.min(maxAllowed, Math.round((this.probe?.minEstimatedBytes ?? 20_480) * 0.7)),
-    );
-    return Math.max(minFloor, Math.min(maxAllowed, Math.round(desired)));
-  }
-
-  private async runCompression(): Promise<void> {
-    if (!this.engine || !this.scan || this.busyMessage) {
-      return;
-    }
-
-    this.busyMessage = this.t('progress.compressing');
-    this.progressFraction = 0.05;
-    this.render();
-
-    try {
-      const res = await this.engine.compressToTarget(
-        this.targetBytes,
-        this.priority,
-        (ev: ProgressEvent) => {
-          this.busyMessage = this.t(PROGRESS_PHASE_KEYS[ev.phase]);
-          this.progressFraction = ev.fraction;
-          this.updateProgressDom();
-        },
-      );
-
-      if (this.outputUrl) {
-        URL.revokeObjectURL(this.outputUrl);
-      }
-      this.outputUrl = URL.createObjectURL(res.blob);
-      this.result = res;
-      this.resultCurrent = true;
-      this.busyMessage = null;
-      this.engineError = null;
-    } catch (err: unknown) {
-      this.busyMessage = null;
-      this.engineError = err instanceof Error ? err.message : String(err);
-    }
-
-    this.render();
-  }
-
-  private async handlePriorityChange(next: QualityPriority): Promise<void> {
-    if (next === this.priority || !this.engine || !this.scan) {
-      return;
-    }
-    this.priority = next;
-    this.resultCurrent = false;
-    await this.engine.ensurePriorityCurve(next);
-    this.updateLivePredictionDom();
-    this.syncActionFocusDom();
-  }
-
-  private handleDownload(): void {
-    if (!this.outputUrl || !this.result) {
-      return;
-    }
-    const baseName = this.fileName.replace(/\.gif$/i, '') || 'compressed';
-    const mbTag = (this.result.outputBytes / (1024 * 1024)).toFixed(1);
-    const a = document.createElement('a');
-    a.href = this.outputUrl;
-    a.download = `${baseName}-${mbTag}mb.gif`;
-    a.click();
-  }
-
-  private resetFile(): void {
-    if (this.originalUrl) {
-      URL.revokeObjectURL(this.originalUrl);
-      this.originalUrl = null;
-    }
-    if (this.outputUrl) {
-      URL.revokeObjectURL(this.outputUrl);
-      this.outputUrl = null;
-    }
-    this.scan = null;
-    this.probe = null;
-    this.result = null;
-    this.resultCurrent = false;
-    this.fileName = '';
-    this.engineError = null;
-    this.render();
-  }
-
-  private updateProgressDom(): void {
-    const pct = Math.max(0, Math.min(100, Math.round(this.progressFraction * 100)));
-    const fill = this.root.querySelector<HTMLElement>('[data-progress-fill]');
-    const label = this.root.querySelector<HTMLElement>('[data-progress-label]');
-    const pctEl = this.root.querySelector<HTMLElement>('[data-progress-pct]');
-    if (fill) {
-      fill.style.width = `${pct}%`;
-    }
-    if (label && this.busyMessage) {
-      label.textContent = this.busyMessage;
-    }
-    if (pctEl) {
-      pctEl.textContent = `${pct}%`;
-    }
-  }
-
-  private renderProgressHtml(extraClass = ''): string {
-    if (!this.busyMessage) {
-      return '';
-    }
-    const pct = Math.max(0, Math.min(100, Math.round(this.progressFraction * 100)));
-    const cls = extraClass ? `progress-wrap ${extraClass}` : 'progress-wrap';
-    return `
-      <div class="${cls}" role="status" aria-live="polite">
-        <div class="progress-head">
-          <span class="progress-status">
-            <span class="progress-spinner" aria-hidden="true"></span>
-            <span class="progress-label" data-progress-label>${escapeHtml(this.busyMessage)}</span>
-          </span>
-          <span class="progress-pct" data-progress-pct>${pct}%</span>
-        </div>
-        <div class="progress-bar">
-          <div class="progress-fill" data-progress-fill style="width: ${pct}%"></div>
-        </div>
-      </div>
-    `;
-  }
-
-  private getOriginalColorCount(scan: GifScanInfo): number {
-    let maxColors = scan.gctSize;
-    for (const f of scan.frames) {
-      if (f.lctSize > maxColors) {
-        maxColors = f.lctSize;
-      }
-    }
-    return Math.max(2, maxColors || 256);
-  }
-
-  private getSliderBounds(scan: GifScanInfo): { minBytes: number; maxBytes: number } {
-    const minBytes = this.clampTargetBytes(0);
-    const maxBytes = Math.max(minBytes + 1024, Math.round(scan.fileBytes * 0.98));
-    return { minBytes, maxBytes };
-  }
-
-  private buildEstimateBars(scan: GifScanInfo): readonly EstimateMetricBar[] {
-    const pred = this.engine?.predictForTarget(this.targetBytes, this.priority) ?? null;
-
-    const sizeKeepPct = Math.max(
-      0,
-      Math.min(100, Math.round((this.targetBytes / Math.max(1, scan.fileBytes)) * 100)),
-    );
-    const sizeDropPct = Math.max(0, 100 - sizeKeepPct);
-
-    const bars: EstimateMetricBar[] = [
-      {
-        id: 'size',
-        label: this.t('workspace.metric.size'),
-        valueText: `${formatBytes(scan.fileBytes)} → ${formatBytes(this.targetBytes)}`,
-        keepPct: sizeKeepPct,
-        tone: sizeDropPct > 0 ? 'saving' : 'unchanged',
-      },
-    ];
-
-    if (!pred) {
-      return bars;
-    }
-
-    const resUnchanged = pred.outWidth === scan.width && pred.outHeight === scan.height;
-    const resKeepPct = resUnchanged
-      ? 100
-      : Math.max(1, Math.min(100, Math.round((pred.outWidth / Math.max(1, scan.width)) * 100)));
-    bars.push({
-      id: 'resolution',
-      label: this.t('workspace.metric.resolution'),
-      valueText: `${scan.width}×${scan.height} → ${pred.outWidth}×${pred.outHeight}`,
-      keepPct: resKeepPct,
-      tone: resUnchanged ? 'unchanged' : 'tradeoff',
-    });
-
-    const origFps = Math.max(0.1, scan.avgFps);
-    const fpsDelta = Math.max(0, Math.round((origFps - pred.outFps) * 10) / 10);
-    const fpsUnchanged = fpsDelta < 0.1;
-    const fpsKeepPct = fpsUnchanged
-      ? 100
-      : Math.max(1, Math.min(100, Math.round((pred.outFps / origFps) * 100)));
-    bars.push({
-      id: 'fps',
-      label: this.t('workspace.metric.fps'),
-      valueText: `${scan.avgFps} → ${pred.outFps} fps`,
-      keepPct: fpsKeepPct,
-      tone: fpsUnchanged ? 'unchanged' : 'tradeoff',
-    });
-
-    const origColors = this.getOriginalColorCount(scan);
-    const outColors = pred.params.tableSize;
-    const colorUnchanged = origColors <= outColors;
-    const colorKeepPct = colorUnchanged
-      ? 100
-      : Math.max(1, Math.min(100, Math.round((outColors / origColors) * 100)));
-    bars.push({
-      id: 'colors',
-      label: this.t('workspace.metric.colors'),
-      valueText: `${origColors} → ${outColors}`,
-      keepPct: colorKeepPct,
-      tone: colorUnchanged ? 'unchanged' : 'tradeoff',
-    });
-
-    return bars;
-  }
-
-  private renderEstimateBarsHtml(bars: readonly EstimateMetricBar[]): string {
-    const itemsHtml = bars
-      .map(
-        (bar) => `
-          <div class="est-row est-tone-${bar.tone}" data-est-row="${bar.id}">
-            <div class="est-row-head">
-              <span class="est-label">${escapeHtml(bar.label)}</span>
-              <span class="est-value" data-est-value="${bar.id}">${escapeHtml(bar.valueText)}</span>
-            </div>
-            <div class="est-bar-track" role="meter" aria-label="${escapeHtml(bar.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bar.keepPct}" data-est-track="${bar.id}">
-              <div class="est-bar-keep" data-est-keep="${bar.id}" style="width: ${bar.keepPct}%"></div>
-            </div>
-          </div>
-        `,
-      )
-      .join('');
-
-    return `
-      <div class="estimate-section">
-        <div class="estimate-head">
-          <span class="section-heading">${escapeHtml(this.t('workspace.estimatedOutput'))}</span>
-        </div>
-        <div class="estimate-bars">${itemsHtml}</div>
-      </div>
-    `;
-  }
-
-  private updateLivePredictionDom(): void {
-    if (!this.engine || !this.scan) {
-      return;
-    }
-    const bars = this.buildEstimateBars(this.scan);
-    for (const bar of bars) {
-      const rowEl = this.root.querySelector<HTMLElement>(`[data-est-row="${bar.id}"]`);
-      if (rowEl) {
-        rowEl.className = `est-row est-tone-${bar.tone}`;
-      }
-      const valEl = this.root.querySelector<HTMLElement>(`[data-est-value="${bar.id}"]`);
-      if (valEl) {
-        valEl.textContent = bar.valueText;
-      }
-      const trackEl = this.root.querySelector<HTMLElement>(`[data-est-track="${bar.id}"]`);
-      if (trackEl) {
-        trackEl.setAttribute('aria-valuenow', String(bar.keepPct));
-      }
-      const keepEl = this.root.querySelector<HTMLElement>(`[data-est-keep="${bar.id}"]`);
-      if (keepEl) {
-        keepEl.style.width = `${bar.keepPct}%`;
-      }
-    }
-  }
-
-  private syncActionFocusDom(): void {
-    const compressBtn = this.root.querySelector<HTMLButtonElement>('[data-compress-btn]');
-    const downloadBtn = this.root.querySelector<HTMLButtonElement>('[data-download-btn]');
-    if (compressBtn) {
-      compressBtn.className = this.resultCurrent ? 'btn' : 'btn btn-primary';
-    }
-    if (downloadBtn) {
-      downloadBtn.className = this.resultCurrent ? 'btn btn-primary' : 'btn';
-    }
+    if (retrying || !this.engine) this.renderMain();
+    this.lockControls();
   }
 
   private render(): void {
-    if (this.screen === 'language') {
-      this.root.innerHTML = `<main class="shell">${renderLanguageView(this.t)}</main>`;
-      this.bindLanguageEvents();
-      return;
-    }
-
-    if (this.screen === 'compatibility') {
-      this.root.innerHTML = `<main class="shell">${renderCompatibilityView(this.compatModel, this.t)}</main>`;
-      this.bindCompatibilityEvents();
-      return;
-    }
-
-    const scan = this.scan;
-    const errorHtml = this.engineError
-      ? `<div class="banner-error">${escapeHtml(this.engineError)}</div>`
-      : '';
-
-    const shellClass = scan ? 'workbench workbench-loaded' : 'workbench workbench-empty';
-    const bodyHtml = scan ? this.renderWorkbenchBody(scan) : this.renderDropzone();
-
+    const t = this.t;
+    document.documentElement.lang = this.locale;
+    document.title = t('app.title');
     this.root.innerHTML = `
-      <main class="page-center" data-locale="${escapeHtml(this.locale)}">
-        <div class="${shellClass}">
-          ${errorHtml}
-          ${bodyHtml}
+      <header class="top">
+        <button class="brand" data-home aria-label="${t('app.home')}">${logo}GIF Squeeze</button>
+        <div class="preferences">${renderLanguageView(this.locale, t)}
+          <button type="button" data-theme-switch class="round" title="${t('app.theme')}" aria-label="${t('app.theme')}">${icon('moon')}${icon('sun')}</button>
         </div>
-      </main>
-    `;
-
-    this.bindEvents();
+      </header>
+      <input type="file" accept="image/gif,.gif" hidden data-file-input>
+      <main></main>
+      <div class="drop-overlay" aria-hidden="true">${icon('upload')}${t('drop.replace')}</div>
+      <div role="alert" class="error" hidden><span></span><button class="round" data-clear aria-label="${t('app.close')}">${icon('close')}</button></div>
+      <dialog class="zoom" aria-label="${t('workspace.expand')}"></dialog>`;
+    this.renderMain();
+    this.lockControls();
   }
 
-  private renderDropzone(): string {
-    const disabled = !this.engine || this.busyMessage !== null;
-    const progressHtml = this.renderProgressHtml('dropzone-progress');
-
-    return `
-      <section class="drop-stage">
-        <div class="dropzone" data-dropzone>
-          <input type="file" accept="image/gif,.gif" class="hidden" data-file-input />
-          <div class="dropzone-glyph" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 16V4" />
-              <path d="M7 9l5-5 5 5" />
-              <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
-            </svg>
-          </div>
-          <h2>${escapeHtml(this.t('drop.heading'))}</h2>
-          <div class="dropzone-or" aria-hidden="true"><span>${escapeHtml(this.t('drop.or'))}</span></div>
-          <button type="button" class="btn btn-primary" data-pick-btn ${disabled ? 'disabled' : ''}>
-            ${escapeHtml(this.t('drop.choose'))}
-          </button>
-          ${progressHtml}
-        </div>
-      </section>
-    `;
-  }
-
-  private renderPreviewStage(scan: GifScanInfo): string {
-    const res = this.result;
-
-    if (!res || !this.outputUrl) {
-      return `
-        <div class="preview-block preview-block-single">
-          <div class="preview-meta-row">
-            <span class="preview-name">${escapeHtml(this.t('workspace.original'))}</span>
-            <span class="preview-specs">${formatBytes(scan.fileBytes)} · ${scan.width}×${scan.height} · ${scan.avgFps} fps</span>
-          </div>
-          <div class="preview-canvas">
-            ${this.originalUrl ? `<img class="preview-img" src="${this.originalUrl}" alt="${escapeHtml(this.t('workspace.altOriginal'))}" />` : ''}
-          </div>
-        </div>
-      `;
+  private renderMain(): void {
+    const s = this.session;
+    const main = this.find('main');
+    if (this.compatibility.overallStatus === 'failed') {
+      main.innerHTML = renderCompatibilityView(this.compatibility, this.t);
+      return;
     }
-
-    const downloadBtnClass = this.resultCurrent ? 'btn btn-primary' : 'btn';
-
-    return `
-      <div class="preview-stack">
-        <div class="preview-block">
-          <div class="preview-meta-row">
-            <span class="preview-name">${escapeHtml(this.t('workspace.original'))}</span>
-            <span class="preview-specs">${formatBytes(res.inputBytes)} · ${scan.width}×${scan.height} · ${scan.avgFps} fps</span>
-          </div>
-          <div class="preview-canvas preview-canvas-compact">
-            ${this.originalUrl ? `<img class="preview-img preview-img-compact" src="${this.originalUrl}" alt="${escapeHtml(this.t('workspace.altOriginal'))}" />` : ''}
-          </div>
-        </div>
-
-        <div class="preview-block preview-block-output">
-          <div class="preview-meta-row">
-            <span class="preview-name">${escapeHtml(this.t('workspace.compressed'))}</span>
-            <span class="preview-specs">${formatBytes(res.outputBytes)} · ${res.outWidth}×${res.outHeight} · ${res.outFps} fps</span>
-          </div>
-          <div class="preview-canvas preview-canvas-compact">
-            <img class="preview-img preview-img-compact" src="${this.outputUrl}" alt="${escapeHtml(this.t('workspace.altCompressed'))}" />
-          </div>
-        </div>
-      </div>
-      <div class="preview-footer">
-        <span class="size-jump">${formatBytes(res.inputBytes)} → <strong>${formatBytes(res.outputBytes)}</strong></span>
-        <button type="button" class="${downloadBtnClass}" data-download-btn>
-          ${escapeHtml(this.t('workspace.download'))}
-        </button>
-      </div>
-    `;
+    main.innerHTML = s ? renderBench(this.t, s.url, s.scan) : renderImport(this.t);
+    this.root.classList.toggle('loaded', !!s);
+    this.find('[data-home]', HTMLButtonElement).disabled = !s;
+    if (!s) return;
+    this.find('[data-filename]').textContent = s.file.name;
+    this.find('[data-min]').textContent = formatBytes(s.min);
+    this.find('[data-max]').textContent = formatBytes(s.max);
+    this.find('[data-unit-select]', HTMLSelectElement).value = s.unit === MB ? 'MB' : 'KB';
+    this.find('#size', HTMLInputElement).addEventListener('focus', (e) => {
+      if (e.target instanceof HTMLInputElement) e.target.select();
+    });
+    if (s.output) this.find('.output', HTMLImageElement).src = s.output.url;
+    this.syncSettings();
+    this.updatePreview();
+    this.updateAction();
   }
 
-  private renderWorkbenchBody(scan: GifScanInfo): string {
-    const { minBytes, maxBytes } = this.getSliderBounds(scan);
-    const useMbUnit = scan.fileBytes >= 2 * 1024 * 1024;
-    const displayValue = useMbUnit
-      ? (this.targetBytes / (1024 * 1024)).toFixed(2)
-      : Math.round(this.targetBytes / 1024).toString();
-    const unitLabel = useMbUnit ? 'MB' : 'KB';
-    const sliderFrac = bytesToLogFraction(this.targetBytes, minBytes, maxBytes);
-    const sliderPos = bytesToSliderPosition(this.targetBytes, minBytes, maxBytes);
-    const estimateBarsHtml = this.renderEstimateBarsHtml(this.buildEstimateBars(scan));
-    const progressHtml = this.renderProgressHtml('controls-progress');
-
-    return `
-      <div class="workbench-columns">
-        <section class="controls-col">
-          <div class="target-block">
-            <div class="target-row">
-              <span class="field-label">${escapeHtml(this.t('workspace.targetMaxSize'))}</span>
-              <label class="size-input-group">
-                <input
-                  type="number"
-                  class="size-input"
-                  data-size-input
-                  step="${useMbUnit ? '0.1' : '10'}"
-                  min="${useMbUnit ? (minBytes / (1024 * 1024)).toFixed(2) : Math.round(minBytes / 1024)}"
-                  max="${useMbUnit ? (maxBytes / (1024 * 1024)).toFixed(2) : Math.round(maxBytes / 1024)}"
-                  value="${displayValue}"
-                  ${this.busyMessage ? 'disabled' : ''}
-                />
-                <span class="size-unit">${unitLabel}</span>
-              </label>
-            </div>
-
-            <div class="slider-wrap">
-              <div class="slider-track" aria-hidden="true">
-                <div class="slider-track-fill" data-slider-fill style="--slider-frac: ${sliderFrac.toFixed(6)}"></div>
-              </div>
-              <input
-                type="range"
-                class="slider"
-                data-size-slider
-                min="0"
-                max="${SLIDER_STEPS}"
-                step="1"
-                value="${sliderPos}"
-                aria-label="${escapeHtml(this.t('workspace.targetSliderAria'))}"
-                ${this.busyMessage ? 'disabled' : ''}
-              />
-            </div>
-            <div class="slider-range-labels">
-              <span>${formatBytes(minBytes)}</span>
-              <span>${formatBytes(maxBytes)}</span>
-            </div>
-          </div>
-
-          ${estimateBarsHtml}
-
-          <div class="controls-actions">
-            <label class="preset-control">
-              <span class="field-label">${escapeHtml(this.t('workspace.preset'))}</span>
-              <select
-                class="preset-select"
-                data-priority-select
-                ${this.busyMessage ? 'disabled' : ''}
-              >
-                <option value="auto" ${this.priority === 'auto' ? 'selected' : ''}>${escapeHtml(this.t('workspace.preset.auto'))}</option>
-                <option value="sharp" ${this.priority === 'sharp' ? 'selected' : ''}>${escapeHtml(this.t('workspace.preset.sharp'))}</option>
-                <option value="smooth" ${this.priority === 'smooth' ? 'selected' : ''}>${escapeHtml(this.t('workspace.preset.smooth'))}</option>
-              </select>
-            </label>
-
-            <div class="controls-action-buttons">
-              <button type="button" class="btn btn-ghost" data-change-file ${this.busyMessage ? 'disabled' : ''}>
-                ${escapeHtml(this.t('workspace.openAnother'))}
-              </button>
-              <button type="button" class="${this.resultCurrent ? 'btn' : 'btn btn-primary'}" data-compress-btn ${this.busyMessage ? 'disabled' : ''}>
-                ${escapeHtml(this.t('workspace.compress'))}
-              </button>
-            </div>
-          </div>
-          ${progressHtml}
-        </section>
-
-        <section class="preview-col">
-          ${this.renderPreviewStage(scan)}
-        </section>
-      </div>
-    `;
+  private lockControls(): void {
+    const locked = this.busy !== null;
+    this.root
+      .querySelectorAll<HTMLButtonElement | HTMLSelectElement | HTMLInputElement>(
+        'main button:not([data-expand], [data-show]), main select, main input, [data-language]',
+      )
+      .forEach((el) => {
+        el.disabled = el.hasAttribute('data-language') ? !!this.busy : locked;
+      });
+    this.find('[data-home]', HTMLButtonElement).disabled = locked || !this.session;
+    this.root.dataset['busy'] = this.busy ?? '';
+    this.find('main').setAttribute('aria-busy', String(!!this.busy));
   }
 
-  private bindEvents(): void {
-    const dropzone = this.root.querySelector<HTMLElement>('[data-dropzone]');
-    const fileInput = this.root.querySelector<HTMLInputElement>('[data-file-input]');
-    const pickBtn = this.root.querySelector<HTMLButtonElement>('[data-pick-btn]');
+  private error(key?: MessageKey): void {
+    this.find('.error').hidden = !key;
+    this.find('.error span').textContent = key ? this.t(key) : '';
+  }
 
-    const handleFile = (file: File | undefined): void => {
+  private async load(file?: File): Promise<void> {
+    // A drop during the initial browser check should still open once the engine is ready.
+    await this.startup;
+    const engine = this.engine;
+    if (!engine || this.busy) return;
+    const previous = this.session;
+    this.error();
+    this.busy = 'load';
+    this.lockControls();
+    this.progress = 0;
+    this.markProgress('progress.analyzing', 0);
+    try {
       if (!file) {
+        const response = await fetch('./Orbit.gif');
+        if (!response.ok) throw new Error('Sample unavailable');
+        file = new File([await response.blob()], 'Orbit.gif', { type: 'image/gif' });
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (String.fromCharCode(...bytes.subarray(0, 3)) !== 'GIF') {
+        this.error('drop.invalid');
         return;
       }
-      void file.arrayBuffer().then((buf) => this.loadGifBytes(file.name, new Uint8Array(buf)));
+
+      // Once probing starts, the engine owns the new file and the old session is invalid.
+      this.session = null;
+      const { scan, probe } = await engine.loadAndProbe(bytes, this.priority, (ev) => {
+        this.markProgress(phases[ev.phase], ev.fraction);
+      });
+      this.session = this.newSession(file, scan, probe);
+      this.showOutput = false;
+    } catch {
+      this.error('drop.error');
+    } finally {
+      if (previous && this.session !== previous) this.releaseUrls(previous);
+      this.busy = null;
+      if (this.session && previous === this.session) this.updateAction();
+      else this.renderMain();
+      this.lockControls();
+    }
+  }
+
+  private releaseUrls(s: Session): void {
+    URL.revokeObjectURL(s.url);
+    if (s.output) URL.revokeObjectURL(s.output.url);
+  }
+
+  private newSession(file: File, scan: GifScanInfo, probe: ProbeReport): Session {
+    const max = Math.max(KB, Math.round(scan.fileBytes * 0.98));
+    const min = Math.min(
+      max,
+      Math.max(
+        Math.min(10 * KB, Math.floor(max / 2)),
+        Math.round(probe.minEstimatedBytes * 0.7),
+        KB,
+      ),
+    );
+    const desired = scan.fileBytes > 12 * MB ? 10 * MB : Math.round(scan.fileBytes / 2);
+    const target = Math.min(max, Math.max(min, desired));
+    return {
+      file,
+      scan,
+      url: URL.createObjectURL(file),
+      min,
+      max,
+      target,
+      unit: scan.fileBytes >= 2 * MB ? MB : KB,
     };
+  }
 
-    if (pickBtn && fileInput) {
-      pickBtn.addEventListener('click', () => {
-        if (this.engine && !this.busyMessage) {
-          fileInput.click();
-        }
-      });
+  private get current(): Output | undefined {
+    const s = this.session;
+    return s && s.output?.target === s.target && s.output.priority === this.priority
+      ? s.output
+      : undefined;
+  }
+
+  private markProgress(label: MessageKey, fraction: number): void {
+    this.progress = Math.max(this.progress, Math.round(100 * fraction));
+    const button = this.find(
+      this.root.classList.contains('loaded') ? '[data-action]' : '[data-pick-btn]',
+    );
+    if (!button.classList.contains('working')) {
+      button.classList.add('working');
+      button.innerHTML = '<span class="progress-label"></span><span class="pct"></span>';
     }
+    button.style.setProperty('--progress', `${this.progress}%`);
+    this.find('.progress-label').textContent = this.t(label);
+    this.find('.pct').textContent = `${this.progress}%`;
+  }
 
-    if (fileInput) {
-      fileInput.addEventListener('change', () => {
-        handleFile(fileInput.files?.[0]);
-      });
+  private async changePriority(mode: QualityPriority): Promise<void> {
+    if (this.busy || !this.engine || !this.session || mode === this.priority) return;
+    const previous = this.priority;
+    this.error();
+    this.priority = mode;
+    this.busy = 'probe';
+    this.lockControls();
+    this.updateModes();
+    try {
+      await this.engine.ensurePriorityCurve(mode);
+    } catch {
+      this.priority = previous;
+      this.error('workspace.probeFailed');
+    } finally {
+      this.busy = null;
+      this.lockControls();
+      this.settingsChanged();
     }
+  }
 
-    if (dropzone) {
-      dropzone.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        dropzone.classList.add('dragging');
+  private async compress(): Promise<void> {
+    const s = this.session;
+    if (this.busy || !this.engine || !s) return;
+    this.error();
+    this.busy = 'compress';
+    this.lockControls();
+    this.progress = 0;
+    this.markProgress('progress.compressing', 0);
+    try {
+      const result = await this.engine.compressToTarget(s.target, this.priority, (ev) => {
+        this.markProgress(phases[ev.phase], ev.fraction);
       });
-      dropzone.addEventListener('dragleave', () => {
-        dropzone.classList.remove('dragging');
-      });
-      dropzone.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropzone.classList.remove('dragging');
-        handleFile(e.dataTransfer?.files[0]);
-      });
-    }
-
-    const changeFileBtn = this.root.querySelector<HTMLButtonElement>('[data-change-file]');
-    changeFileBtn?.addEventListener('click', () => {
-      this.resetFile();
-    });
-
-    const slider = this.root.querySelector<HTMLInputElement>('[data-size-slider]');
-    const sliderFill = this.root.querySelector<HTMLElement>('[data-slider-fill]');
-    const sizeInput = this.root.querySelector<HTMLInputElement>('[data-size-input]');
-    const compressBtn = this.root.querySelector<HTMLButtonElement>('[data-compress-btn]');
-    const scan = this.scan;
-    const useMbUnit = (scan?.fileBytes ?? 0) >= 2 * 1024 * 1024;
-
-    if (slider && scan) {
-      const { minBytes, maxBytes } = this.getSliderBounds(scan);
-
-      const syncTargetToDom = (nextBytes: number, sliderPos?: number): void => {
-        this.targetBytes = this.clampTargetBytes(nextBytes);
-        this.resultCurrent = false;
-        const frac =
-          sliderPos !== undefined
-            ? sliderPos / SLIDER_STEPS
-            : bytesToLogFraction(this.targetBytes, minBytes, maxBytes);
-        if (sliderPos === undefined) {
-          slider.value = String(bytesToSliderPosition(this.targetBytes, minBytes, maxBytes));
-        }
-        if (sliderFill) {
-          sliderFill.style.setProperty('--slider-frac', frac.toFixed(6));
-        }
-        if (sizeInput) {
-          sizeInput.value = useMbUnit
-            ? (this.targetBytes / (1024 * 1024)).toFixed(2)
-            : Math.round(this.targetBytes / 1024).toString();
-        }
-        this.updateLivePredictionDom();
-        this.syncActionFocusDom();
+      if (s.output) URL.revokeObjectURL(s.output.url);
+      s.output = {
+        result,
+        target: s.target,
+        priority: this.priority,
+        url: URL.createObjectURL(result.blob),
       };
-
-      slider.addEventListener('input', () => {
-        const pos = Number(slider.value);
-        const nextBytes = sliderPositionToBytes(pos, minBytes, maxBytes);
-        syncTargetToDom(nextBytes, pos);
-      });
-
-      sizeInput?.addEventListener('change', () => {
-        const raw = Number(sizeInput.value);
-        if (Number.isFinite(raw) && raw > 0) {
-          const bytes = useMbUnit ? raw * 1024 * 1024 : raw * 1024;
-          syncTargetToDom(bytes);
-        }
-      });
+      this.showOutput = true;
+      // Give the two native GIF players a common starting point.
+      URL.revokeObjectURL(s.url);
+      s.url = URL.createObjectURL(s.file);
+      this.find('.original', HTMLImageElement).src = s.url;
+      this.find('.output', HTMLImageElement).src = s.output.url;
+      if (!this.reduced.matches) {
+        const timing = { duration: 480, easing: 'cubic-bezier(.18,.8,.21,1)' };
+        this.find('.original').animate(
+          { opacity: [1, 1], clipPath: ['inset(0 0 0 0)', 'inset(0 0 0 100%)'] },
+          timing,
+        );
+        this.find('.output').animate(
+          { opacity: [1, 1], clipPath: ['inset(0 100% 0 0)', 'inset(0 0 0 0)'] },
+          timing,
+        );
+      }
+    } catch {
+      this.error('workspace.failed');
+    } finally {
+      this.busy = null;
+      this.lockControls();
+      this.updateAction();
+      this.updatePreview();
+      this.updateMetrics();
     }
+  }
 
-    const prioritySelect = this.root.querySelector<HTMLSelectElement>('[data-priority-select]');
-    prioritySelect?.addEventListener('change', () => {
-      const next = prioritySelect.value;
-      if (next === 'auto' || next === 'sharp' || next === 'smooth') {
-        void this.handlePriorityChange(next);
+  private download(): void {
+    const s = this.session;
+    if (!s?.output) return;
+    const a = document.createElement('a');
+    a.href = s.output.url;
+    const tag = (s.output.result.outputBytes / MB).toFixed(1);
+    a.download = `${s.file.name.replace(/\.gif$/i, '') || 'compressed'}-${tag}mb.gif`;
+    a.click();
+  }
+
+  private updateAction(): void {
+    const button = this.find('[data-action]');
+    const output = this.current;
+    const action = output ? 'download' : 'compress';
+    if (button.dataset['action'] === action && !button.classList.contains('working')) return;
+    button.classList.remove('working');
+    button.dataset['action'] = action;
+    button.innerHTML = `<span class="action-content">${icon(action)}${this.t(output ? 'workspace.download' : 'workspace.compress')}
+      ${output ? `<span class="file-size">${formatBytes(output.result.outputBytes)}</span>` : ''}</span>`;
+  }
+
+  private updatePreview(): void {
+    const s = this.session;
+    if (!s) return;
+    const result = this.showOutput ? s.output?.result : undefined;
+    this.find('.viewer').classList.toggle('has-output', !!s.output);
+    this.find('.viewer').classList.toggle('show-output', !!result);
+    this.find('.output').hidden = !s.output;
+    this.find('.compare').hidden = !s.output;
+    this.find('[data-original-label]').hidden = !!s.output;
+    this.find('.compare').style.setProperty('--index', result ? '1' : '0');
+    this.find('[data-show="output"]').textContent = this.t(
+      this.current ? 'workspace.compressed' : 'workspace.last',
+    );
+    this.find('[data-show="original"]').setAttribute('aria-pressed', String(!result));
+    this.find('[data-show="output"]').setAttribute('aria-pressed', String(!!result));
+    this.find('.original').setAttribute('aria-hidden', String(!!result));
+    this.find('.output').setAttribute('aria-hidden', String(!result));
+    this.find('[data-image-size]').textContent = formatBytes(
+      result?.outputBytes ?? s.scan.fileBytes,
+    );
+    this.find('[data-image-specs]').textContent = result
+      ? ` · ${result.outWidth} × ${result.outHeight} · ${result.outFps} fps`
+      : ` · ${s.scan.width} × ${s.scan.height} · ${s.scan.avgFps} fps`;
+  }
+
+  private zoom(): void {
+    const s = this.session;
+    if (!s) return;
+    const dialog = this.find('.zoom', HTMLDialogElement);
+    const output = this.showOutput ? s.output : undefined;
+    dialog.innerHTML = `<img alt="${this.t(output ? 'workspace.altCompressed' : 'workspace.altOriginal')}" src="${output?.url ?? s.url}">
+      <button class="round dismiss" aria-label="${this.t('app.close')}" data-dismiss>${icon('close')}</button>`;
+    dialog.onclose = () => {
+      dialog.replaceChildren();
+    };
+    dialog.showModal();
+  }
+
+  private updateModes(): void {
+    this.find('.presets').style.setProperty('--index', String(modes.indexOf(this.priority)));
+    this.root.querySelectorAll<HTMLElement>('[data-mode]').forEach((button) => {
+      button.setAttribute('aria-pressed', String(button.dataset['mode'] === this.priority));
+    });
+  }
+
+  private updateMetrics(): void {
+    const s = this.session;
+    if (!s) return;
+    const result = this.current?.result;
+    const spec = result ?? this.engine?.predictForTarget(s.target, this.priority);
+    if (!spec) return;
+    this.find('[data-metric-title]').textContent = this.t(
+      result ? 'workspace.output' : 'workspace.estimatedOutput',
+    );
+    const saved = this.find('[data-savings]');
+    saved.classList.toggle('exceeded', !!result && !result.hitTarget);
+    saved.textContent =
+      result && !result.hitTarget
+        ? this.t('workspace.over', { size: formatBytes(result.outputBytes - result.targetBytes) })
+        : result && result.outputBytes < result.inputBytes
+          ? this.t('workspace.smaller', {
+              amount: Math.round(100 * (1 - result.outputBytes / result.inputBytes)),
+            })
+          : '';
+    for (const [key, text] of Object.entries(metricValues(spec))) {
+      const el = this.find(`[data-value="${key}"]`);
+      if (el.textContent === text) continue;
+      el.textContent = text;
+      if (!this.reduced.matches && !el.getAnimations().length)
+        el.animate(
+          [
+            { transform: 'translateY(3px)', opacity: 0.58 },
+            { transform: 'translateY(0)', opacity: 1 },
+          ],
+          { duration: 160, easing: 'ease-out' },
+        );
+    }
+  }
+
+  private syncSettings(): void {
+    const s = this.session;
+    if (!s) return;
+    const input = this.find('#size', HTMLInputElement);
+    input.value = (s.target / s.unit).toFixed(s.unit === MB ? (s.target < 0.1 * MB ? 3 : 2) : 0);
+    this.find('[data-measure]').textContent = input.value;
+    this.find('[data-unit]').textContent = s.unit === MB ? 'MB' : 'KB';
+    const slider = this.find('[data-size-slider]', HTMLInputElement);
+    const pos = bytesToSliderPosition(s.target, s.min, s.max);
+    slider.value = String(pos);
+    slider.setAttribute('aria-valuetext', formatBytes(s.target));
+    this.find('.ruler').style.setProperty('--pos', String(pos / SLIDER_STEPS));
+    this.updateModes();
+    this.updateMetrics();
+  }
+
+  private settingsChanged(): void {
+    this.syncSettings();
+    if (this.session?.output) {
+      this.showOutput = !!this.current;
+      this.updatePreview();
+    }
+    this.updateAction();
+  }
+
+  private setTarget(value: number): void {
+    const s = this.session;
+    if (!s || this.busy) return;
+    if (Number.isFinite(value) && value > 0)
+      s.target = Math.max(s.min, Math.min(s.max, Math.round(value)));
+    this.settingsChanged();
+  }
+
+  private pick(): void {
+    if (!this.busy && this.compatibility.overallStatus !== 'failed') {
+      this.find('[data-file-input]', HTMLInputElement).click();
+    }
+  }
+
+  private listen(): void {
+    this.root.addEventListener('click', (e) => {
+      if (!(e.target instanceof Element)) return;
+      const button = e.target.closest('button');
+      if (e.target instanceof HTMLDialogElement) e.target.close();
+      if (!button) return;
+      if (button.hasAttribute('data-home') && this.session && !this.busy) {
+        this.releaseUrls(this.session);
+        this.session = null;
+        this.error();
+        this.renderMain();
+        this.lockControls();
+      }
+      if (button.hasAttribute('data-theme-switch')) {
+        const html = document.documentElement;
+        const next = html.dataset['theme'] === 'dark' ? 'light' : 'dark';
+        html.dataset['theme'] = next;
+        savePreference('gif-theme', next);
+      }
+      if (button.hasAttribute('data-retry')) {
+        button.disabled = true;
+        this.startup = this.start();
+      }
+      if (button.hasAttribute('data-dismiss')) button.closest('dialog')?.close();
+      if (button.hasAttribute('data-clear')) this.error();
+      if (button.hasAttribute('data-pick-btn') || button.hasAttribute('data-art')) this.pick();
+      if (button.hasAttribute('data-sample')) void this.load();
+      if (button.hasAttribute('data-expand')) this.zoom();
+      if (button.hasAttribute('data-show')) {
+        this.showOutput = button.dataset['show'] === 'output';
+        this.updatePreview();
+      }
+      const mode = modes.find((m) => m === button.dataset['mode']);
+      if (mode) void this.changePriority(mode);
+      if (button.hasAttribute('data-action')) {
+        if (this.current) this.download();
+        else void this.compress();
       }
     });
 
-    compressBtn?.addEventListener('click', () => {
-      void this.runCompression();
-    });
-
-    const downloadBtn = this.root.querySelector<HTMLButtonElement>('[data-download-btn]');
-    downloadBtn?.addEventListener('click', () => {
-      this.handleDownload();
-    });
-  }
-
-  private bindLanguageEvents(): void {
-    const buttons = this.root.querySelectorAll<HTMLButtonElement>('[data-select-locale]');
-    for (const btn of buttons) {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset['selectLocale'];
-        if (id && isLocaleId(id)) {
-          this.selectLocale(id);
-        }
-      });
-    }
-  }
-
-  private bindCompatibilityEvents(): void {
-    const continueBtn = this.root.querySelector<HTMLButtonElement>('[data-compat-continue]');
-    continueBtn?.addEventListener('click', () => {
-      if (this.compatModel.overallStatus === 'passed' && this.engine) {
-        this.screen = 'workspace';
+    this.root.addEventListener('change', (e) => {
+      const target = e.target;
+      if (target instanceof HTMLInputElement && target.type === 'file') {
+        const file = target.files?.[0];
+        target.value = '';
+        if (file) void this.load(file);
+      } else if (target instanceof HTMLInputElement && target.id === 'size' && this.session) {
+        this.setTarget(Number(target.value.replace(',', '.')) * this.session.unit);
+      } else if (
+        target instanceof HTMLSelectElement &&
+        target.hasAttribute('data-unit-select') &&
+        this.session
+      ) {
+        this.session.unit = target.value === 'MB' ? MB : KB;
+        this.syncSettings();
+      } else if (target instanceof HTMLSelectElement && isLocaleId(target.value)) {
+        this.locale = target.value;
+        savePreference('gif-language', target.value);
+        this.t = createTranslator(this.locale);
         this.render();
       }
     });
+    this.root.addEventListener('input', (e) => {
+      const input = e.target;
+      if (!(input instanceof HTMLInputElement) || !this.session) return;
+      if (input.type === 'range') {
+        this.setTarget(
+          sliderPositionToBytes(Number(input.value), this.session.min, this.session.max),
+        );
+      } else if (input.id === 'size') this.find('[data-measure]').textContent = input.value;
+    });
+    window.addEventListener('keydown', (e) => {
+      if (this.root.querySelector('dialog[open]')) return;
+      if (e.key.toLowerCase() === 'o' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        this.pick();
+      }
+      if (e.target instanceof HTMLInputElement && e.target.id === 'size') {
+        if (e.key === 'Escape') this.syncSettings();
+        if (e.key === 'Enter' || e.key === 'Escape') e.target.blur();
+      }
+    });
+    window.addEventListener('paste', (e) => {
+      const file = e.clipboardData?.files[0];
+      if (file && !this.root.querySelector('dialog[open]')) void this.load(file);
+    });
+    window.addEventListener('dragenter', (e) => {
+      if (
+        !e.dataTransfer?.types.includes('Files') ||
+        this.busy ||
+        this.root.querySelector('dialog[open]')
+      )
+        return;
+      e.preventDefault();
+      if (this.dragDepth++ === 0) this.dragging(true);
+    });
+    window.addEventListener('dragover', (e) => {
+      e.preventDefault();
+    });
+    window.addEventListener('dragleave', () => {
+      if (this.dragDepth > 0 && --this.dragDepth === 0) this.dragging(false);
+    });
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      this.dragDepth = 0;
+      this.dragging(false);
+      const file = e.dataTransfer?.files[0];
+      if (file && !this.root.querySelector('dialog[open]')) void this.load(file);
+    });
+  }
+
+  private dragging(active: boolean): void {
+    this.root.classList.toggle('dragging', active);
+    const heading = this.root.querySelector('h1');
+    if (heading) heading.textContent = this.t(active ? 'drop.active' : 'drop.heading');
   }
 }

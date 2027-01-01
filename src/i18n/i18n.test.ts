@@ -41,7 +41,7 @@ describe('i18n catalogs', () => {
   it('interpolates parameters cleanly in every locale', () => {
     for (const locale of LOCALES) {
       const t = createTranslator(locale.id);
-      const rendered = t('compat.passedSubtitle', { total: 4 });
+      const rendered = t('workspace.smaller', { amount: 4 });
       expect(rendered).toContain('4');
       expect(rendered).not.toMatch(/\{\w+\}/);
     }
